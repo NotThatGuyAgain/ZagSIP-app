@@ -67,7 +67,7 @@ Assistants address accounts by their stable ID, never by label.
 | `selectedAccountId`, `activeAccountId`, `pendingAccountId` | Which account is in which state? |
 | `accountSwitch` | Is a switch `idle`, `queued`, `switching` or `failed`? Includes the target `accountId` and `error`. |
 | `accountApply` | Did the engine apply the account? |
-| `registrationState` | Did the registrar accept it? Includes `effectiveExpirySeconds`. |
+| `registrationState` | Did the registrar accept it? Includes `effectiveExpirySeconds`, and `sipOutbound` with the negotiated keep-alive (`negotiated`, `transport`, `keepAlive`, `intervalSeconds`, `flowTimer`). |
 
 See [status compatibility](architecture.md#registration-and-status-compatibility) for the older `registration`, `registrationReason` and `accountPending` fields.
 

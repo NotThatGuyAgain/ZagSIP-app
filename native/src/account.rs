@@ -35,6 +35,11 @@ pub struct AccountProfile {
     pub register_account: bool,
     #[serde(default = "default_expiry")]
     pub registration_expiry_seconds: u32,
+    /// Request an RFC 5626 SIP outbound flow for registration. The engine then sends SIP
+    /// keep-alives on that flow, but only when the registrar answers `Require: outbound`.
+    /// This concerns SIP signaling only; media traversal is separate.
+    #[serde(default)]
+    pub sip_outbound: bool,
     /// How media addresses are discovered: `off`, `stun`, `turn` or `ice`. This concerns
     /// RTP only; SIP signaling routing and keep-alive are separate settings.
     #[serde(default = "traversal_off")]
@@ -105,6 +110,7 @@ impl Default for AccountProfile {
             has_password: false,
             register_account: registration_enabled(),
             registration_expiry_seconds: default_expiry(),
+            sip_outbound: false,
             media_encryption: encryption_off(),
             media_traversal: traversal_off(),
             traversal_server: String::new(),
@@ -127,6 +133,11 @@ pub struct Account {
     pub id: String,
     #[serde(flatten)]
     pub profile: AccountProfile,
+    /// The RFC 5626 instance ID (`+sip.instance`): a random UUID drawn once per account and
+    /// saved with it, so it survives restart and rename and differs between installs. It is
+    /// separate from the ID, which also keys the credential store.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sip_instance: String,
     /// Why this account's saved password cannot be read, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_error: Option<String>,
@@ -249,6 +260,8 @@ fn migrate(directory: &Path) -> Result<Stored, String> {
     stored.accounts.push(Account {
         id: MIGRATED_ID.into(),
         profile,
+        // Every migrated install shares the ID, never the instance.
+        sip_instance: new_sip_instance(),
         credential_error: None,
     });
     if let Err(error) = write(directory, &stored) {
@@ -263,13 +276,17 @@ fn migrate(directory: &Path) -> Result<Stored, String> {
     Ok(stored)
 }
 
-/// Replace the collection atomically so a failed write never leaves a partial file.
+/// Replace the collection atomically so a failed write never leaves a partial file. An
+/// account saved before SIP outbound existed gets its instance ID with this write.
 fn write(directory: &Path, stored: &Stored) -> Result<(), String> {
     let accounts = stored
         .accounts
         .iter()
         .cloned()
         .map(|mut account| {
+            if account.sip_instance.is_empty() {
+                account.sip_instance = new_sip_instance();
+            }
             account.profile.has_password = false;
             account.profile.has_traversal_password = false;
             account.credential_error = None;
@@ -430,7 +447,8 @@ pub fn address(profile: &AccountProfile) -> String {
 /// `sip:number@domain;transport=…`, both from `aor`. From and To carry the address of
 /// record. Without a route, requests go to the domain's host and port. The route, when
 /// present, is the single loose Route of REGISTER and INVITE and decides the next hop
-/// and its transport.
+/// and its transport. SIP outbound needs a route for its flow, so without a proxy it routes
+/// through the server.
 #[derive(Debug, PartialEq)]
 pub struct Addressing {
     pub aor: String,
@@ -447,7 +465,7 @@ pub fn addressing(profile: &AccountProfile) -> Addressing {
             .filter(|param| !param.eq_ignore_ascii_case("lr"))
             .collect::<Vec<_>>()
             .join(";")
-    } else if separate_domain(profile) {
+    } else if separate_domain(profile) || profile.sip_outbound {
         format!("sip:{};transport={}", profile.server, profile.transport)
     } else {
         String::new()
@@ -608,6 +626,43 @@ pub fn media_nat(profile: &AccountProfile) -> MediaNat {
     }
 }
 
+/// The engine maintains a SIP outbound flow only for the registrations it sends.
+pub(crate) fn validate_sip_outbound(profile: &AccountProfile) -> Result<(), String> {
+    if profile.sip_outbound && !profile.register_account {
+        return Err(
+            "SIP outbound needs registration. Turn on Register account or turn SIP outbound off."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// A new RFC 5626 instance ID, in the hyphenated lowercase form baresip writes as
+/// `<urn:uuid:…>`.
+fn new_sip_instance() -> String {
+    Uuid::new_v4().hyphenated().to_string()
+}
+
+/// The account's saved RFC 5626 instance ID. An account saved before SIP outbound existed
+/// and never saved since gets one now, saved before it is used, so it never changes.
+pub fn sip_instance(directory: &Path, id: &str) -> Result<String, String> {
+    let find = |stored: &Stored| {
+        stored
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.sip_instance.clone())
+            .ok_or_else(|| "This account no longer exists".to_owned())
+    };
+    let stored = stored(directory)?;
+    let instance = find(&stored)?;
+    if !instance.is_empty() {
+        return Ok(instance);
+    }
+    write(directory, &stored)?;
+    find(&self::stored(directory)?)
+}
+
 pub(crate) fn validate_expiry(seconds: u32) -> Result<(), String> {
     if !(1..=86400).contains(&seconds) {
         return Err("Requested registration expiry must be 1 to 86400 seconds".into());
@@ -657,6 +712,7 @@ pub(crate) fn validate(profile: &AccountProfile) -> Result<(), String> {
             return Err("Every request goes through the outbound proxy, so a server separate from the domain would never be used. Leave the domain blank or remove the proxy.".into());
         }
     }
+    validate_sip_outbound(profile)?;
     validate_encryption(profile)?;
     validate_traversal(profile)
 }
@@ -964,6 +1020,7 @@ fn insert(
     stored.accounts.push(Account {
         id: id.clone(),
         profile,
+        sip_instance: new_sip_instance(),
         credential_error: None,
     });
     let previous = stored.selected.clone();
@@ -1036,6 +1093,8 @@ pub fn duplicate(directory: &Path, id: &str, copy_password: bool) -> Result<Stri
     stored.accounts.push(Account {
         id: copy.clone(),
         profile,
+        // A copy is a separate SIP instance.
+        sip_instance: new_sip_instance(),
         credential_error: None,
     });
     if let Err(error) = write(directory, &stored) {

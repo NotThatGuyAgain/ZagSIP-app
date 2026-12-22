@@ -5,6 +5,7 @@
 - [Connecting and recovering](#connecting-and-recovering)
 - [Several accounts](#several-accounts)
 - [Calls](#calls)
+- [SIP signaling NAT](#sip-signaling-nat)
 - [Audio encryption](#audio-encryption)
 - [Media traversal](#media-traversal)
 - [Passwords and saved files](#passwords-and-saved-files)
@@ -58,7 +59,7 @@ Turn registration off for direct calls or an IP-authenticated trunk. The connect
 
 On launch, ZagSIP restores the selected account and makes one connection attempt. To stop this, turn off **Settings → Connection → Connect automatically on launch**. The account then waits for **Connect**.
 
-The status bar shows Connecting, Registering, Registered, Registration failed or Disconnected. After a failure it shows the reason with **Retry**, **Edit account** and **Open logs**. ZagSIP does not retry on its own.
+The status bar shows Connecting, Registering, Registered, Registration failed or Disconnected. After a failure it shows the reason with **Retry**, **Edit account** and **Open logs**. ZagSIP does not retry on its own, except after a lost [SIP outbound flow](#sip-signaling-nat).
 
 **Disconnect** keeps the app offline for the rest of the session. ZagSIP tells you when a saved account cannot be read back because the profile is damaged or its credential is unavailable.
 
@@ -101,6 +102,25 @@ On the History, Settings and AI access tabs, a call bar with **Hang up** stays a
 
 Incoming calls offer **Answer** and **Decline** in the Workspace and the call bar. They request attention in the taskbar or dock, but ZagSIP does not take focus.
 
+## SIP signaling NAT
+
+**SIP signaling NAT** in the account editor keeps the path to your server open through a NAT. It is **Off** by default. **SIP outbound (RFC 5626)** asks the registrar for an outbound flow and requires **Register account**.
+
+ZagSIP sends keep-alives only when the registrar answers with `Require: outbound`. A server that does not support RFC 5626 gets none.
+
+| Transport | Keep-alive | Interval |
+| --- | --- | --- |
+| UDP | STUN Binding on the SIP socket | The registrar's `Flow-Timer`, otherwise 29 s |
+| TCP, TLS | CRLFCRLF ping. A missing pong for 10 s closes the connection. | The registrar's `Flow-Timer`, otherwise 120 s, never below 20 s |
+
+Each keep-alive goes out after 80–100% of the interval. The interval stays the same through every refresh. While connected, the editor shows the keep-alive in use.
+
+- **Lost flow.** If a keep-alive fails or your public address changes, registration fails with `SIP outbound flow failed (...)`. The engine registers again by itself after 30–60 s, or longer after repeated failures. **Connect** retries at once.
+- **Ending a flow.** Disconnecting, switching accounts or registering again first unregisters and then closes the old flow. The next registration waits for that, at most 4 s. During a call the old connections stay open, because closing them would drop the call.
+- **What is sent.** REGISTER carries `Supported: gruu, outbound, path`, a `reg-id` and a `+sip.instance`, a random UUID saved with the account. It goes through the outbound proxy, or through the server when no proxy is set.
+
+Not available: a manual keep-alive interval, keep-alives without SIP outbound, and a manual public Contact or Via address. Without SIP outbound, Contact and Via carry this device's local address, and Via includes `rport` so a server can still answer through the NAT. ZagSIP does not follow network changes, so reconnect after changing networks.
+
 ## Audio encryption
 
 **Audio encryption** in the account editor is **Off** for new and existing accounts.
@@ -122,7 +142,7 @@ ZagSIP always verifies the TLS server certificate. TLS and SDES protect each hop
 
 ## Media traversal
 
-**Media traversal** in the account editor controls how the other party reaches your RTP audio. It is separate from the outbound proxy, which routes SIP requests, and from SIP keep-alive traffic, which maintains the signaling path.
+**Media traversal** in the account editor controls how the other party reaches your RTP audio. It is separate from the outbound proxy, which routes SIP requests, and from [SIP signaling NAT](#sip-signaling-nat), which maintains the signaling path.
 
 | Mode | Server and credentials | What the other party receives |
 | --- | --- | --- |
@@ -148,7 +168,7 @@ Gathering happens during call setup. It can delay or prevent an INVITE even when
 - If a STUN or TURN server over UDP never replies, the call fails after about 40 seconds without sending an INVITE.
 - ICE uses shorter timers. In a loopback test with a silent TURN server, the call failed after about 2 seconds.
 
-Loopback tests cover synthetic media and signaling. Real NAT mappings, firewalls, ICE peer negotiation and provider interoperability still need validation on your network.
+Loopback tests cover synthetic media and signaling, including SIP outbound over UDP and TCP. Real NAT mappings, firewalls, TLS keep-alives, ICE peer negotiation and provider interoperability still need validation on your network.
 
 ## Passwords and saved files
 

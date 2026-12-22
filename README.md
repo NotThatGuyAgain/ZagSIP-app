@@ -46,7 +46,7 @@ If registration fails, the status bar shows the reason with **Retry**, **Edit ac
 
 | Guide | Covers |
 | --- | --- |
-| [Using ZagSIP](docs/usage.md) | Accounts, registration, switching, calls, SRTP, STUN/TURN/ICE, passwords |
+| [Using ZagSIP](docs/usage.md) | Accounts, registration, switching, calls, SRTP, SIP keep-alive, STUN/TURN/ICE, passwords |
 | [Diagnostics](docs/diagnostics.md) | SIP inspector, exports, retention, what is redacted |
 | [AI access](docs/mcp.md) | MCP setup, tools and safeguards |
 | [Embedded engine](engine/README.md) | Engine build, linked modules, engine tests |

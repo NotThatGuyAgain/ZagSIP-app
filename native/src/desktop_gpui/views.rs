@@ -202,6 +202,7 @@ impl ZagSipApp {
         let status_label = match self.snapshot.registration {
             super::Registration::Registered {
                 effective_expiry_seconds: Some(seconds),
+                ..
             } if status_kind == "ok" => {
                 format!("{status_label} ({seconds} s)")
             }
@@ -2162,6 +2163,7 @@ impl ZagSipApp {
                                             )),
                                     ),
                             )
+                            .child(self.sip_outbound_section(p, cx))
                             .child(self.media_encryption_section(p, cx))
                             .child(self.media_traversal_section(p, cx))
                             .child(self.labeled_row(
@@ -2641,6 +2643,53 @@ impl ZagSipApp {
                 cx.notify();
             }))
             .child(label)
+    }
+
+    /// SIP signaling NAT: the RFC 5626 outbound flow and what the registrar negotiated for it.
+    fn sip_outbound_section(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.form.sip_outbound;
+        let effective = match &self.snapshot.registration {
+            super::Registration::Registered {
+                sip_outbound: Some(flow),
+                ..
+            } if self.snapshot.is_applied(&self.form.account_id) => Some(flow.summary()),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child("SIP signaling NAT"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(self.choice_chip("sipnat-off".into(), "Off", !on, p, cx, |this| {
+                        this.form.sip_outbound = false
+                    }))
+                    .child(self.choice_chip(
+                        "sipnat-outbound".into(),
+                        "SIP outbound (RFC 5626)",
+                        on,
+                        p,
+                        cx,
+                        |this| this.form.sip_outbound = true,
+                    )),
+            )
+            .child(div().text_xs().text_color(p.text_muted).child(if on {
+                "Registers with reg-id and +sip.instance through the outbound proxy, or the server when none is set. Keep-alives start only if the registrar answers Require: outbound: STUN on UDP, CRLF on TCP/TLS, at its Flow-Timer or the engine default (29 s UDP, 120 s TCP/TLS)."
+            } else {
+                "No SIP keep-alive. The Contact and Via use this device's local address."
+            }))
+            .when_some(effective, |el, line| {
+                el.child(div().text_xs().text_color(p.text).child(line))
+            })
     }
 
     /// Media traversal mode with only the fields the chosen mode uses.
