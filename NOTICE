@@ -1,0 +1,7 @@
+ZagSIP
+Copyright 2026 NotThatGuyAgain
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Release packages also contain third-party components under their own licenses,
+including baresip, libre and OpenSSL. Their notices are included in the packages.
