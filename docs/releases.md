@@ -45,6 +45,23 @@ git push origin v0.1.1
 
 The workflow validates all version files and the tag, runs TypeScript, MCP and native fixture tests, verifies the embedded engine on each platform, and builds all packages. Only after Windows and both Mac builds succeed does it create a **draft** GitHub Release containing the downloads. Review the packages, add release notes and publish the draft when ready. Once a version has shipped, use a new version for further changes. If a build fails after preparation, re-run the failed jobs for that run rather than bumping again. Re-running a tag with an existing draft requires managing that draft first; the workflow does not overwrite published releases.
 
+## Pinned build inputs
+
+Everything downloaded for a release is pinned, so a changed upstream file fails the build instead of entering the package. Update pins on purpose, in a PR:
+
+| Input | Where | How to update |
+| --- | --- | --- |
+| baresip and libre | `native/build.rs`, both `prepare-embedded-engine` scripts | Change the commit in all three |
+| CA bundle | Both `prepare-embedded-engine` scripts | Take a date and SHA-256 from [curl.se](https://curl.se/docs/caextract.html) |
+| OpenSSL on macOS | `scripts/build-openssl.sh` | Change the version and the SHA-256 from the OpenSSL release |
+| OpenSSL and Inno Setup on Windows | `release.yml`, `windows-usable.yml` | Change the Chocolatey `--version`; the OpenSSL package checks the installer's hash |
+| GitHub Actions | All workflows | Change the commit SHA and its version comment |
+| cargo-audit | `pr-checks.yml` | Change the version and SHA-256 |
+
+The OpenSSL Windows installer may disappear upstream after a newer release. The install step then fails until the pin is raised. Check for OpenSSL security releases before every release, because these copies are linked into the app.
+
+The Rust compiler follows the `stable` channel and is not pinned.
+
 ## Build locally on Windows
 
 Install the native prerequisites in [the engine guide](../engine/README.md), plus Inno Setup 6. Then:
