@@ -1,0 +1,24 @@
+name: Dependency audit
+on:
+  pull_request:
+    paths: ['native/Cargo.toml', 'native/Cargo.lock', '.github/workflows/audit.yml']
+  push:
+    branches: [main]
+    paths: ['native/Cargo.toml', 'native/Cargo.lock', '.github/workflows/audit.yml']
+  # New advisories appear without a code change.
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      # Fails on vulnerabilities. Unmaintained, unsound and yanked crates are only reported.
+      - run: cargo audit --file native/Cargo.lock

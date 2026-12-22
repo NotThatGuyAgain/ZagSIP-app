@@ -1,0 +1,55 @@
+name: CodeQL
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # New queries can find problems in unchanged code.
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codeql-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+jobs:
+  analyze:
+    name: Analyze ${{ matrix.language }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: c-cpp
+            build-mode: manual
+          - language: rust
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      # Compile only the shim. The upstream headers stay outside the checkout, so
+      # their own findings are not reported here. The script holds the pinned commits.
+      - name: Compile the C shim against the pinned engine headers
+        if: matrix.language == 'c-cpp'
+        run: |
+          for name in re baresip; do
+            sha="$(grep -oE "\b$name:[0-9a-f]{40}\b" scripts/prepare-embedded-engine.sh | cut -d: -f2)"
+            git init -q "$RUNNER_TEMP/$name"
+            git -C "$RUNNER_TEMP/$name" fetch -q --depth 1 "https://github.com/baresip/$name.git" "$sha"
+            git -C "$RUNNER_TEMP/$name" checkout -q FETCH_HEAD
+          done
+          gcc -c native/engine/shim.c -o "$RUNNER_TEMP/shim.o" -I"$RUNNER_TEMP/re/include" -I"$RUNNER_TEMP/baresip/include"
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

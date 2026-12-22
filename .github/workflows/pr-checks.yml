@@ -18,6 +18,8 @@ jobs:
           node-version: '22'
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native -> target
@@ -28,5 +30,5 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:native
-      - name: Type-check the GPUI desktop
-        run: cargo check --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture -j 2
+      - name: Lint and type-check the core, GPUI desktop and tests
+        run: cargo clippy --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture --all-targets -j 2 -- -D warnings
