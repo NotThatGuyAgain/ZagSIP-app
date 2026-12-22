@@ -107,6 +107,7 @@ async fn check_traversal(case: &str) {
     };
     engine
         .execute(Intent::ApplyAccount {
+            sip_instance: String::new(),
             profile,
             password: String::new(),
             traversal_password: if case == "rejected" {
@@ -134,6 +135,7 @@ async fn check_traversal(case: &str) {
                         assert_eq!(endpoint.rejected, case == "rejected");
                         closed = true;
                         engine.execute(Intent::ApplyAccount {
+                            sip_instance: String::new(),
                             profile: AccountProfile {
                                 server: server.clone(),
                                 username: "direct".into(),
@@ -363,6 +365,7 @@ async fn embedded_engine_dispatches_and_reconnects_without_a_second_initializati
     assert!(!reconnected.is_closed());
     engine
         .execute(Intent::ApplyAccount {
+            sip_instance: String::new(),
             profile: zagsip_core::account::AccountProfile {
                 server: "127.0.0.1:9".into(),
                 username: "synthetic".into(),
@@ -438,6 +441,7 @@ async fn retiring_an_account_releases_live_call_priority() {
         },
         password: String::new(),
         traversal_password: String::new(),
+        sip_instance: String::new(),
     };
     for retire in [Intent::Disconnect, account("replacement")] {
         engine.execute(account("dut")).await.unwrap();
@@ -476,6 +480,7 @@ async fn incoming_native_event_redacts_peer_password_without_changing_call_id() 
         .unwrap();
     engine
         .execute(Intent::ApplyAccount {
+            sip_instance: String::new(),
             profile: zagsip_core::account::AccountProfile {
                 server: format!("127.0.0.1:{port}"),
                 username: "dut".into(),
@@ -833,7 +838,8 @@ async fn check_registration_expiry(configured: Option<u32>, requested: u32) {
         matches!(
             s.registration,
             Registration::Registered {
-                effective_expiry_seconds: Some(480)
+                effective_expiry_seconds: Some(480),
+                ..
             }
         )
     })
@@ -977,6 +983,667 @@ async fn digest_challenge_stays_visible_and_credentials_are_redacted_in_the_trac
             "{secret} leaked"
         );
     }
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+/// A packet a loopback registrar received: SIP text, or a STUN Binding request.
+enum Received {
+    Sip(String, std::net::SocketAddr),
+    Binding(Vec<u8>, std::net::SocketAddr),
+}
+
+async fn receive(socket: &tokio::net::UdpSocket) -> Received {
+    receive_within(socket, std::time::Duration::from_secs(5))
+        .await
+        .expect("registrar received nothing")
+}
+
+async fn receive_within(
+    socket: &tokio::net::UdpSocket,
+    within: std::time::Duration,
+) -> Option<Received> {
+    let mut bytes = [0; 65536];
+    let (len, peer) = tokio::time::timeout(within, socket.recv_from(&mut bytes))
+        .await
+        .ok()?
+        .unwrap();
+    let packet = &bytes[..len];
+    Some(
+        if len >= 20 && packet[..2] == [0, 1] && packet[4..8] == [0x21, 0x12, 0xa4, 0x42] {
+            Received::Binding(packet.to_vec(), peer)
+        } else {
+            Received::Sip(String::from_utf8_lossy(packet).into_owned(), peer)
+        },
+    )
+}
+
+fn unregisters(request: &str) -> bool {
+    header(request, "Contact").split(';').any(|p| p == "expires=0")
+}
+
+/// A STUN Binding success that reports `mapped` as the client's public address.
+fn binding_success(request: &[u8], mapped: std::net::SocketAddr) -> Vec<u8> {
+    let std::net::SocketAddr::V4(mapped) = mapped else {
+        panic!("IPv4 loopback only")
+    };
+    let mut reply = request[..20].to_vec();
+    reply[..2].copy_from_slice(&[1, 1]);
+    reply[2..4].copy_from_slice(&12u16.to_be_bytes());
+    reply.extend([0, 0x20, 0, 8, 0, 1]); // XOR-MAPPED-ADDRESS, IPv4
+    reply.extend((mapped.port() ^ 0x2112).to_be_bytes());
+    let ip = u32::from(*mapped.ip()) ^ 0x2112_a442;
+    reply.extend(ip.to_be_bytes());
+    reply
+}
+
+/// Answer the next REGISTER that adds a binding with 200 OK plus `extra`, acknowledging
+/// unregistrations (expires=0) and STUN Bindings on the way. Returns the REGISTER.
+async fn accept_register(socket: &tokio::net::UdpSocket, extra: &str) -> String {
+    loop {
+        match receive(socket).await {
+            Received::Binding(request, peer) => {
+                socket
+                    .send_to(&binding_success(&request, peer), peer)
+                    .await
+                    .unwrap();
+            }
+            Received::Sip(request, peer) => {
+                assert!(request.starts_with("REGISTER "), "{request}");
+                let contact = header(&request, "Contact");
+                let reply = response(&request, "200 OK", &format!("Contact: {contact}\r\n{extra}"));
+                socket.send_to(reply.as_bytes(), peer).await.unwrap();
+                if !contact.split(';').any(|p| p == "expires=0") {
+                    return request;
+                }
+            }
+        }
+    }
+}
+
+/// The next STUN Binding, skipping only unregistrations, which are acknowledged.
+async fn next_binding(socket: &tokio::net::UdpSocket) -> (Vec<u8>, std::net::SocketAddr) {
+    loop {
+        match receive(socket).await {
+            Received::Binding(request, peer) => return (request, peer),
+            Received::Sip(request, peer) => {
+                let contact = header(&request, "Contact");
+                assert!(contact.contains("expires=0"), "{request}");
+                let reply = response(&request, "200 OK", "");
+                socket.send_to(reply.as_bytes(), peer).await.unwrap();
+            }
+        }
+    }
+}
+
+fn negotiated(
+    snapshot: &zagsip_core::model::Snapshot,
+    keep_alive: &str,
+    seconds: u32,
+) -> bool {
+    matches!(
+        &snapshot.registration,
+        zagsip_core::registration::Registration::Registered {
+            sip_outbound: Some(flow),
+            ..
+        } if flow.negotiated
+            && flow.flow_timer
+            && flow.keep_alive.as_deref() == Some(keep_alive)
+            && flow.interval_seconds == Some(seconds)
+    )
+}
+
+#[tokio::test]
+async fn sip_outbound_keeps_the_udp_flow_alive_detects_its_loss_and_stays_per_account() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use zagsip_core::{
+        account,
+        registration::Registration,
+        runtime::{Caller, Command, SwitchMode},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let edge_address = edge.local_addr().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let create = |server: std::net::SocketAddr, user: &str, outbound: bool| {
+        let input = serde_json::from_value(json!({
+            "server":server.to_string(), "username":user, "password":"loopback-only",
+            "sipOutbound":outbound
+        }))
+        .unwrap();
+        account::create(folder.path(), input).unwrap()
+    };
+    let flow_account = create(edge_address, "flow", true);
+    let plain_account = create(plain.local_addr().unwrap(), "plain", false);
+    let runtime = embedded(folder.path(), EmbeddedConfig::loopback()).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+
+    // The REGISTER asks for an RFC 5626 flow through the server, as no proxy is set.
+    let require = "Require: outbound\r\nFlow-Timer: 1\r\n";
+    let request = accept_register(&edge, require).await;
+    assert!(header(&request, "Supported").contains("outbound"), "{request}");
+    let contact = header(&request, "Contact");
+    assert!(contact.contains(";reg-id=1"), "{contact}");
+    let instance = account::sip_instance(folder.path(), &flow_account).unwrap();
+    assert!(
+        contact.contains(&format!("+sip.instance=\"<urn:uuid:{instance}>\"")),
+        "{contact}"
+    );
+    assert!(
+        header(&request, "Route").contains(&format!("sip:{edge_address};transport=udp")),
+        "{request}"
+    );
+
+    // The registrar's Flow-Timer sets the STUN keep-alive: one Binding at once to learn the
+    // mapping, then one every 0.8–1 s on the same flow.
+    for _ in 0..2 {
+        let (binding, peer) = next_binding(&edge).await;
+        edge.send_to(&binding_success(&binding, peer), peer)
+            .await
+            .unwrap();
+    }
+    wait(&runtime, |s| negotiated(s, "stun", 1)).await;
+
+    // A changed public mapping means the flow is gone: registration fails at once.
+    let (binding, peer) = next_binding(&edge).await;
+    let moved = std::net::SocketAddr::new(peer.ip(), peer.port().wrapping_add(1));
+    edge.send_to(&binding_success(&binding, moved), peer)
+        .await
+        .unwrap();
+    wait(&runtime, |s| {
+        matches!(&s.registration, Registration::Failed { reason }
+            if reason.starts_with("SIP outbound flow failed"))
+    })
+    .await;
+
+    // Registering again builds a new flow and restarts the keep-alive.
+    runtime
+        .execute(Command::Register, Caller::Desktop)
+        .await
+        .unwrap();
+    let request = accept_register(&edge, require).await;
+    assert!(header(&request, "Contact").contains(";reg-id=1"));
+    let (binding, peer) = next_binding(&edge).await;
+    edge.send_to(&binding_success(&binding, peer), peer)
+        .await
+        .unwrap();
+    wait(&runtime, |s| negotiated(s, "stun", 1)).await;
+
+    // Another account registers without the flow's instance, reg-id or keep-alive.
+    runtime
+        .execute(
+            Command::SwitchAccount {
+                account_id: plain_account.clone(),
+                mode: SwitchMode::IfIdle,
+                connect: false,
+            },
+            Caller::Desktop,
+        )
+        .await
+        .unwrap();
+    // The retired account unregisters first; the next one registers after that.
+    loop {
+        match receive(&edge).await {
+            Received::Binding(request, peer) => {
+                edge.send_to(&binding_success(&request, peer), peer)
+                    .await
+                    .unwrap();
+            }
+            Received::Sip(request, peer) => {
+                assert!(unregisters(&request), "{request}");
+                let reply = response(&request, "200 OK", "");
+                edge.send_to(reply.as_bytes(), peer).await.unwrap();
+                break;
+            }
+        }
+    }
+    let request = accept_register(&plain, "").await;
+    let contact = header(&request, "Contact");
+    assert!(!contact.contains("reg-id") && !contact.contains("+sip.instance"), "{contact}");
+    assert!(!header(&request, "Supported").contains("outbound"), "{request}");
+    assert_eq!(header(&request, "Route"), "", "{request}");
+    wait(&runtime, |s| {
+        s.is_applied(&plain_account)
+            && s.registration
+                == Registration::Registered {
+                    effective_expiry_seconds: Some(300),
+                    sip_outbound: None,
+                }
+    })
+    .await;
+    // The retired flow stops once its unregistration completes. An active 1 s flow would
+    // send a Binding in any 1.5 s, so the end of this window stays silent.
+    let start = tokio::time::Instant::now();
+    let mut last_binding = None;
+    while let Ok(packet) =
+        tokio::time::timeout_at(start + Duration::from_millis(3500), receive(&edge)).await
+    {
+        match packet {
+            Received::Binding(request, peer) => {
+                last_binding = Some(start.elapsed());
+                edge.send_to(&binding_success(&request, peer), peer)
+                    .await
+                    .unwrap();
+            }
+            Received::Sip(request, peer) => {
+                assert!(header(&request, "Contact").contains("expires=0"), "{request}");
+                let reply = response(&request, "200 OK", "");
+                edge.send_to(reply.as_bytes(), peer).await.unwrap();
+            }
+        }
+    }
+    assert!(
+        last_binding.map_or(true, |at| at < Duration::from_secs(2)),
+        "Binding {last_binding:?} after the switch"
+    );
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+#[tokio::test]
+async fn sip_outbound_over_tcp_pings_the_flow_with_crlf_at_the_minimum_interval() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zagsip_core::{
+        account,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let input = serde_json::from_value(json!({
+        "server":listener.local_addr().unwrap().to_string(), "username":"stream",
+        "password":"loopback-only", "transport":"tcp", "sipOutbound":true
+    }))
+    .unwrap();
+    account::create(folder.path(), input).unwrap();
+    let runtime = embedded(folder.path(), EmbeddedConfig::loopback().with_tcp()).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buffer = Vec::new();
+    let mut chunk = [0; 4096];
+    while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "connection closed");
+        buffer.extend(&chunk[..n]);
+    }
+    let request = String::from_utf8_lossy(&buffer).into_owned();
+    assert!(request.starts_with("REGISTER "), "{request}");
+    assert!(header(&request, "Contact").contains(";reg-id=1"), "{request}");
+    // A Flow-Timer below libre's 20 s floor is raised to it.
+    let contact = header(&request, "Contact");
+    let reply = response(
+        &request,
+        "200 OK",
+        &format!("Contact: {contact}\r\nRequire: outbound\r\nFlow-Timer: 1\r\n"),
+    );
+    // The keep-alive starts when the 200 OK arrives, so no ping can come earlier than 80%
+    // of 20 s after it is sent.
+    let started = tokio::time::Instant::now();
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    wait(&runtime, |s| negotiated(s, "crlf", 20)).await;
+
+    // The first CRLFCRLF ping follows after 80–100% of 20 s; answer it with a CRLF pong.
+    let mut ping = [0; 4];
+    tokio::time::timeout(Duration::from_secs(25), stream.read_exact(&mut ping))
+        .await
+        .expect("no CRLF keep-alive")
+        .unwrap();
+    assert_eq!(&ping, b"\r\n\r\n");
+    assert!(started.elapsed() >= Duration::from_secs(16), "{:?}", started.elapsed());
+    stream.write_all(b"\r\n").await.unwrap();
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+/// What a loopback registrar reads from a SIP-over-TCP flow.
+#[derive(Debug)]
+enum Streamed {
+    Sip(String),
+    /// A CRLFCRLF keep-alive ping.
+    Ping,
+    /// The client closed the connection.
+    Closed,
+}
+
+/// A loopback registrar's end of the client's TCP flow.
+struct Flow {
+    stream: tokio::net::TcpStream,
+    buffer: Vec<u8>,
+}
+
+impl Flow {
+    async fn accept(listener: &tokio::net::TcpListener) -> Self {
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("no TCP connection")
+                .unwrap();
+        Self {
+            stream,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The next message, ping or close within `within`, or `None` when nothing came.
+    async fn next(&mut self, within: std::time::Duration) -> Option<Streamed> {
+        use tokio::io::AsyncReadExt;
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if self.buffer.starts_with(b"\r\n\r\n") {
+                self.buffer.drain(..4);
+                return Some(Streamed::Ping);
+            }
+            // REGISTER carries no body, so a message ends with its blank line.
+            if let Some(end) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let message: Vec<u8> = self.buffer.drain(..end + 4).collect();
+                return Some(Streamed::Sip(String::from_utf8_lossy(&message).into_owned()));
+            }
+            let mut chunk = [0; 4096];
+            let read = tokio::time::timeout_at(deadline, self.stream.read(&mut chunk)).await;
+            match read {
+                Err(_) => return None,
+                Ok(Ok(0)) | Ok(Err(_)) => return Some(Streamed::Closed),
+                Ok(Ok(n)) => self.buffer.extend(&chunk[..n]),
+            }
+        }
+    }
+
+    async fn send(&mut self, message: &str) {
+        use tokio::io::AsyncWriteExt;
+        self.stream.write_all(message.as_bytes()).await.unwrap();
+    }
+
+    /// Answer the next REGISTER with 200 OK plus `extra` and return it.
+    async fn accept_register(&mut self, extra: &str) -> String {
+        let next = self.next(std::time::Duration::from_secs(5)).await;
+        let Some(Streamed::Sip(request)) = next else {
+            panic!("expected a REGISTER, got {next:?}")
+        };
+        assert!(request.starts_with("REGISTER "), "{request}");
+        let contact = header(&request, "Contact");
+        self.send(&response(&request, "200 OK", &format!("Contact: {contact}\r\n{extra}")))
+            .await;
+        request
+    }
+
+    /// Acknowledge the unregistration, then expect the client to close the flow at once: no
+    /// keep-alive may outlive the account.
+    async fn closes_after_unregistering(&mut self) {
+        let next = self.next(std::time::Duration::from_secs(5)).await;
+        let Some(Streamed::Sip(request)) = next else {
+            panic!("expected the unregistration, got {next:?}")
+        };
+        assert!(unregisters(&request), "{request}");
+        self.send(&response(&request, "200 OK", "")).await;
+        let next = self.next(std::time::Duration::from_secs(5)).await;
+        assert!(
+            matches!(next, Some(Streamed::Closed)),
+            "the retired flow stays open: {next:?}"
+        );
+    }
+}
+
+/// A TCP account with SIP outbound, registered with a 20 s CRLF keep-alive.
+async fn tcp_flow(
+    folder: &std::path::Path,
+    listener: &tokio::net::TcpListener,
+) -> (Arc<zagsip_core::runtime::Runtime>, Flow) {
+    use serde_json::json;
+    use zagsip_core::{
+        account,
+        runtime::{Caller, Command},
+    };
+    let input = serde_json::from_value(json!({
+        "server":listener.local_addr().unwrap().to_string(), "username":"stream",
+        "password":"loopback-only", "transport":"tcp", "sipOutbound":true
+    }))
+    .unwrap();
+    account::create(folder, input).unwrap();
+    let runtime = embedded(folder, EmbeddedConfig::loopback().with_tcp()).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+    let mut flow = Flow::accept(listener).await;
+    flow.accept_register("Require: outbound\r\nFlow-Timer: 1\r\n")
+        .await;
+    wait(&runtime, |s| negotiated(s, "crlf", 20)).await;
+    (runtime, flow)
+}
+
+#[tokio::test]
+async fn disconnecting_unregisters_and_then_closes_the_tcp_flow() {
+    use zagsip_core::{
+        account,
+        registration::Registration,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let (runtime, mut flow) = tcp_flow(folder.path(), &listener).await;
+
+    runtime
+        .execute(Command::Disconnect, Caller::Desktop)
+        .await
+        .unwrap();
+    // libre would otherwise keep pinging the connection every 16–20 s.
+    flow.closes_after_unregistering().await;
+    wait(&runtime, |s| s.registration == Registration::Offline).await;
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+#[tokio::test]
+async fn switching_away_from_a_tcp_flow_closes_it_before_the_next_account_registers() {
+    use serde_json::json;
+    use zagsip_core::{
+        account,
+        registration::Registration,
+        runtime::{Caller, Command, SwitchMode},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let (runtime, mut flow) = tcp_flow(folder.path(), &listener).await;
+    let input = serde_json::from_value(json!({
+        "server":plain.local_addr().unwrap().to_string(), "username":"plain",
+        "password":"loopback-only"
+    }))
+    .unwrap();
+    let plain_account = account::create(folder.path(), input).unwrap();
+
+    runtime
+        .execute(
+            Command::SwitchAccount {
+                account_id: plain_account.clone(),
+                mode: SwitchMode::IfIdle,
+                connect: false,
+            },
+            Caller::Desktop,
+        )
+        .await
+        .unwrap();
+    flow.closes_after_unregistering().await;
+    // The next account registers without SIP outbound, and nothing pings for it.
+    let request = accept_register(&plain, "").await;
+    assert!(!header(&request, "Contact").contains("reg-id"), "{request}");
+    wait(&runtime, |s| {
+        s.is_applied(&plain_account)
+            && matches!(
+                s.registration,
+                Registration::Registered {
+                    sip_outbound: None,
+                    ..
+                }
+            )
+    })
+    .await;
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+#[tokio::test]
+async fn refreshes_never_change_the_running_keep_alive() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use zagsip_core::{
+        account,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    // A 2 s registration refreshes about every 1.8 s.
+    let input = serde_json::from_value(json!({
+        "server":edge.local_addr().unwrap().to_string(), "username":"refresh",
+        "password":"loopback-only", "sipOutbound":true, "registrationExpirySeconds":2
+    }))
+    .unwrap();
+    account::create(folder.path(), input).unwrap();
+    let runtime = embedded(folder.path(), EmbeddedConfig::loopback()).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+    accept_register(&edge, "Require: outbound\r\nFlow-Timer: 1\r\n").await;
+
+    // The first refresh asks for 25 s, later ones drop Require: outbound. libre keeps the
+    // 1 s keep-alive it started, so Bindings keep coming about every second.
+    let start = tokio::time::Instant::now();
+    let mut refreshes = 0;
+    let mut bindings = vec![];
+    while start.elapsed() < Duration::from_secs(7) {
+        match receive(&edge).await {
+            Received::Binding(request, peer) => {
+                bindings.push(start.elapsed());
+                edge.send_to(&binding_success(&request, peer), peer)
+                    .await
+                    .unwrap();
+            }
+            Received::Sip(request, peer) => {
+                let contact = header(&request, "Contact");
+                let extra = if unregisters(&request) {
+                    String::new()
+                } else {
+                    refreshes += 1;
+                    let flow = if refreshes == 1 {
+                        "Require: outbound\r\nFlow-Timer: 25\r\n"
+                    } else {
+                        ""
+                    };
+                    format!("Contact: {contact}\r\n{flow}")
+                };
+                let reply = response(&request, "200 OK", &extra);
+                edge.send_to(reply.as_bytes(), peer).await.unwrap();
+            }
+        }
+    }
+    assert!(refreshes >= 2, "{refreshes} refreshes");
+    let gaps: Vec<_> = bindings.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        bindings.len() >= 5 && gaps.iter().all(|gap| *gap < Duration::from_millis(1500)),
+        "Bindings at {bindings:?}"
+    );
+    // The snapshot reports the keep-alive libre runs, not the last refresh's answer.
+    wait(&runtime, |s| negotiated(s, "stun", 1)).await;
+    runtime.shutdown().await;
+    account::forget_password(folder.path());
+}
+
+/// libre re-registers 30–60 s after a flow fails (RFC 5626 section 4.5 backoff with one
+/// failure). That wait is hard-coded in libre's `sipreg`, so this test takes up to a minute.
+#[tokio::test]
+async fn a_failed_flow_registers_again_by_itself() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use zagsip_core::{
+        account,
+        registration::Registration,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let input = serde_json::from_value(json!({
+        "server":edge.local_addr().unwrap().to_string(), "username":"recover",
+        "password":"loopback-only", "sipOutbound":true
+    }))
+    .unwrap();
+    account::create(folder.path(), input).unwrap();
+    let runtime = embedded(folder.path(), EmbeddedConfig::loopback()).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+    let require = "Require: outbound\r\nFlow-Timer: 1\r\n";
+    accept_register(&edge, require).await;
+    let (binding, peer) = next_binding(&edge).await;
+    edge.send_to(&binding_success(&binding, peer), peer)
+        .await
+        .unwrap();
+    wait(&runtime, |s| negotiated(s, "stun", 1)).await;
+
+    // A changed mapping fails the flow.
+    let (binding, peer) = next_binding(&edge).await;
+    let moved = std::net::SocketAddr::new(peer.ip(), peer.port().wrapping_add(1));
+    edge.send_to(&binding_success(&binding, moved), peer)
+        .await
+        .unwrap();
+    wait(&runtime, |s| {
+        matches!(&s.registration, Registration::Failed { reason }
+            if reason.starts_with("SIP outbound flow failed"))
+    })
+    .await;
+
+    // Without any command, the engine registers a new flow and keeps it alive again.
+    let failed = tokio::time::Instant::now();
+    let request = loop {
+        let packet = receive_within(&edge, Duration::from_secs(65))
+            .await
+            .expect("no REGISTER within 65 s of the flow failure");
+        match packet {
+            Received::Sip(request, peer) if !unregisters(&request) => {
+                let contact = header(&request, "Contact");
+                let reply = response(&request, "200 OK", &format!("Contact: {contact}\r\n{require}"));
+                edge.send_to(reply.as_bytes(), peer).await.unwrap();
+                break request;
+            }
+            Received::Sip(request, peer) => {
+                let reply = response(&request, "200 OK", "");
+                edge.send_to(reply.as_bytes(), peer).await.unwrap();
+            }
+            Received::Binding(..) => panic!("the failed flow is still kept alive"),
+        }
+    };
+    assert!(header(&request, "Contact").contains(";reg-id=1"), "{request}");
+    assert!(failed.elapsed() >= Duration::from_secs(25), "{:?}", failed.elapsed());
+    let (binding, peer) = next_binding(&edge).await;
+    edge.send_to(&binding_success(&binding, peer), peer)
+        .await
+        .unwrap();
+    wait(&runtime, |s| negotiated(s, "stun", 1)).await;
     runtime.shutdown().await;
     account::forget_password(folder.path());
 }

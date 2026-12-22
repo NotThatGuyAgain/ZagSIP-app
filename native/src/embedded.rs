@@ -103,6 +103,13 @@ impl EmbeddedConfig {
         self.config = self.config.replace("net_interface 127.0.0.1\n", "");
         self
     }
+    /// Also listen for SIP over TCP on loopback, for tests of TCP signaling.
+    pub fn with_tcp(mut self) -> Self {
+        self.config = self
+            .config
+            .replace("sip_transports udp\n", "sip_transports udp,tcp\n");
+        self
+    }
     pub fn with_required_module(mut self, name: &str) -> Self {
         self.modules.push(';');
         self.modules.push_str(name);
@@ -215,10 +222,17 @@ extern "C" {
         user: *const c_char,
         password: *const c_char,
     ) -> i32;
+    fn zs_sip_outbound(instance: *const c_char) -> i32;
     fn zs_effective_expiry() -> u32;
     fn zs_register() -> i32;
     fn zs_registered() -> i32;
     fn zs_call(op: i32, id: *const c_char, value: *const c_char, on: i32) -> i32;
+}
+// Engine-thread state for the applied account's SIP outbound flow. libre traces each SIP
+// message and emits registration events on this thread, in the order it handles them.
+thread_local! {
+    static SIP_FLOW: std::cell::RefCell<crate::registration::FlowTracker> =
+        std::cell::RefCell::new(Default::default());
 }
 struct Shared {
     sink: RwLock<Sink>,
@@ -295,19 +309,32 @@ extern "C" fn event_cb(event: *const Event, ctx: *mut c_void) {
                     if expiry > 0 {
                         message["effectiveExpirySeconds"] = json!(expiry);
                     }
+                    if let Some(flow) = SIP_FLOW.with_borrow(|f| f.registered()) {
+                        message["sipOutbound"] = json!(flow);
+                    }
+                }
+                if message["type"] == "REGISTER_FAIL"
+                    && SIP_FLOW.with_borrow_mut(|f| f.failed(&owned(e.text)))
+                {
+                    message["sipOutboundFlowFailed"] = json!(true);
                 }
                 EngineEvent::Message(message)
             }
-            2 => EngineEvent::Log(EngineLog::native(
-                e.outgoing != 0,
-                &owned(e.name),
-                &String::from_utf8_lossy(std::slice::from_raw_parts(e.text.cast(), e.len)),
-                crate::model::SipCapture {
-                    source: endpoint(e.src_ip, e.src_port),
-                    destination: endpoint(e.dst_ip, e.dst_port),
-                    captured_at_us: i64::try_from(e.captured_at_us).ok().filter(|t| *t > 0),
-                },
-            )),
+            2 => {
+                let raw = String::from_utf8_lossy(std::slice::from_raw_parts(e.text.cast(), e.len));
+                let transport = owned(e.name);
+                SIP_FLOW.with_borrow_mut(|f| f.trace(e.outgoing != 0, &transport, &raw));
+                EngineEvent::Log(EngineLog::native(
+                    e.outgoing != 0,
+                    &transport,
+                    &raw,
+                    crate::model::SipCapture {
+                        source: endpoint(e.src_ip, e.src_port),
+                        destination: endpoint(e.dst_ip, e.dst_port),
+                        captured_at_us: i64::try_from(e.captured_at_us).ok().filter(|t| *t > 0),
+                    },
+                ))
+            }
             _ => EngineEvent::Log(EngineLog::system(
                 &owned(e.text),
                 &owned(e.name),
@@ -381,7 +408,15 @@ unsafe fn perform(intent: Intent, shared: &Shared) -> Result<Reply, EngineError>
             profile,
             password,
             traversal_password,
+            sip_instance,
         } => {
+            // The retired account's flow never describes the new one.
+            SIP_FLOW.with_borrow_mut(|f| f.reset(false));
+            let instance = cstr(if profile.sip_outbound {
+                &sip_instance
+            } else {
+                ""
+            })?;
             let nat = crate::account::media_nat(&profile);
             let nat_module = cstr(nat.module)?;
             let nat_server = cstr(&nat.server)?;
@@ -411,6 +446,11 @@ unsafe fn perform(intent: Intent, shared: &Shared) -> Result<Reply, EngineError>
                 proxy.as_ptr(),
                 profile.register_interval(),
             ))?;
+            if let Err(e) = check(zs_sip_outbound(instance.as_ptr())) {
+                zs_disconnect();
+                return Err(e);
+            }
+            SIP_FLOW.with_borrow_mut(|f| f.reset(profile.sip_outbound));
             for header in profile.headers {
                 let name = cstr(&header.name)?;
                 let value = cstr(&header.value)?;

@@ -57,7 +57,7 @@ export function createServer(dispatch: Dispatch) {
     "get_status",
     {
       description:
-        "Read native engine, typed registrationState and accountApply outcomes, and current calls. selectedAccountId is the account chosen for use, activeAccountId the account applied in the engine (null while offline, switching, or after a failed switch), and pendingAccountId a switch queued until calls end. accountSwitch.state is idle, queued, switching, or failed (with accountId, and error on failure). A connected account with registration disabled reports registrationState.state=disabled. A registered account may report registrationState.effectiveExpirySeconds. Legacy registration, registrationReason, and accountPending fields remain available. Requires AI access enabled in the desktop.",
+        "Read native engine, typed registrationState and accountApply outcomes, and current calls. selectedAccountId is the account chosen for use, activeAccountId the account applied in the engine (null while offline, switching, or after a failed switch), and pendingAccountId a switch queued until calls end. accountSwitch.state is idle, queued, switching, or failed (with accountId, and error on failure). A connected account with registration disabled reports registrationState.state=disabled. A registered account may report registrationState.effectiveExpirySeconds, and, when it requested SIP outbound (RFC 5626), registrationState.sipOutbound with negotiated, transport, keepAlive (stun or crlf), intervalSeconds and flowTimer. Legacy registration, registrationReason, and accountPending fields remain available. Requires AI access enabled in the desktop.",
       inputSchema: {},
       annotations: read,
     },

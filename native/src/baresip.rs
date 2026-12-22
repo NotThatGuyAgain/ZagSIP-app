@@ -115,6 +115,8 @@ pub enum Intent {
         password: String,
         /// The TURN password, empty unless the profile relays media through TURN.
         traversal_password: String,
+        /// The account's RFC 5626 instance ID; empty unless the profile requests SIP outbound.
+        sip_instance: String,
     },
     Register,
     RegistrationInfo,
@@ -204,15 +206,25 @@ impl Session {
         }
         crate::account::validate_expiry(account.profile.registration_expiry_seconds)
             .map_err(EngineError::Account)?;
+        crate::account::validate_sip_outbound(&account.profile).map_err(EngineError::Account)?;
         crate::account::validate_traversal(&account.profile).map_err(EngineError::Account)?;
         let password =
             crate::account::secret(&self.directory, account).map_err(EngineError::Account)?;
         let traversal_password = crate::account::traversal_secret(&self.directory, account)
             .map_err(EngineError::Account)?;
+        let sip_instance = if !account.profile.sip_outbound {
+            String::new()
+        } else if account.sip_instance.is_empty() {
+            crate::account::sip_instance(&self.directory, &account.id)
+                .map_err(EngineError::Account)?
+        } else {
+            account.sip_instance.clone()
+        };
         Ok(Intent::ApplyAccount {
             profile: account.profile.clone(),
             password,
             traversal_password,
+            sip_instance,
         })
     }
     /// Replace the engine's account with one prepared by `account_intent`.

@@ -38,6 +38,17 @@ static struct config pristine;
 static struct mqueue *queue;
 static struct tmr stop_timer;
 static struct tmr admission_timer;
+/* RFC 5626 flow retirement. On UDP libre stops a flow's keep-alive once its registration
+   client is gone; a TCP/TLS connection keeps pinging (transp.c reschedules it regardless).
+   A registration client holds the SIP stack, so references above the idle count are
+   clients still unregistering. Once they are done (or after FLOW_RETIRE_MS), the SIP
+   transports are rebuilt, which closes the retired flow, and a deferred REGISTER goes out
+   on a fresh one. */
+enum { FLOW_RETIRE_MS = 4000 };
+static struct tmr flow_timer;
+static uint32_t idle_sip_refs;
+static uint64_t flow_deadline;
+static bool flow_used, flow_retiring, register_deferred;
 #ifdef ZAGSIP_TEST_FIXTURE
 static struct tmr fault_timer;
 static uint64_t fault_after_ms;
@@ -50,7 +61,7 @@ static void fail_loop(void *arg) { (void)arg; fault_error=EIO; re_cancel(); }
 static void exited(void *arg) { (void)arg; re_cancel(); }
 static void force_stop(void *arg) { (void)arg; ua_stop_all(true); }
 void zs_stop(void) {
-    current=NULL;
+    current=NULL; flow_retiring=register_deferred=false; tmr_cancel(&flow_timer);
     tone=mem_deref(tone);
     tmr_start(&stop_timer,1500,force_stop,NULL);
     ua_stop_all(false);
@@ -116,14 +127,45 @@ static void log_cb(uint32_t level, const char *msg) {
 }
 static struct log logger = {{0},log_cb};
 static void queue_cb(int id, void *data, void *arg) { (void)id; (void)arg; host_command(data,host); }
+static int send_register(void) {
+    const char *nat=account_sipnat(ua_account(current));
+    flow_used = nat && !str_casecmp(nat,"outbound");
+    return ua_register(current);
+}
+static void reset_flows(void *arg) {
+    int err;
+    (void)arg;
+    if (mem_nrefs(uag_sip())>idle_sip_refs && tmr_jiffies()<flow_deadline) {
+        tmr_start(&flow_timer,20,reset_flows,NULL);
+        return;
+    }
+    flow_retiring=false;
+    /* Rebuilding the transports would also drop a call's connection. */
+    if (current && !list_isempty(ua_calls(current)))
+        loglv(LEVEL_WARN,"zagsip: a call is active, so the retired SIP outbound flow stays open\n");
+    else if ((err=uag_reset_transp(false,false)) != 0)
+        loglv(LEVEL_WARN,"zagsip: cannot rebuild the SIP transports: %m\n",err);
+    if (register_deferred && current) {
+        register_deferred=false;
+        if ((err=send_register()) != 0)
+            (void)bevent_ua_emit(BEVENT_REGISTER_FAIL,current,"%m",err);
+    }
+}
+/* Called after the flow's registration client is released: it unregisters first. */
+static void retire_flow(void) {
+    flow_used=false; flow_retiring=true;
+    flow_deadline=tmr_jiffies()+FLOW_RETIRE_MS;
+    tmr_start(&flow_timer,0,reset_flows,NULL);
+}
 void zs_disconnect(void) {
-    struct ua *old=current; current=NULL; tone=mem_deref(tone);
+    struct ua *old=current; current=NULL; tone=mem_deref(tone); register_deferred=false;
     /* ua_destroy/sipreg's destructor own unregistering. Sending another
        unregister while REGISTER is pending creates two replies to retired state. */
     if (old) {
         (void)account_set_auth_pass(ua_account(old),NULL);
         (void)account_set_stun_pass(ua_account(old),NULL);
         ua_destroy(old);
+        if (flow_used) retire_flow();
     }
 }
 void zs_close(void) {
@@ -133,6 +175,8 @@ void zs_close(void) {
 #endif
     tmr_cancel(&stop_timer);
     zs_disconnect();
+    tmr_cancel(&flow_timer);
+    flow_used=flow_retiring=register_deferred=false;
     queue=mem_deref(queue);
     if (ready_event) bevent_unregister(event_cb);
     if (ready_ua) { sip_set_trace_handler(uag_sip(),NULL); uag_set_exit_handler(NULL,NULL); ua_close(); }
@@ -166,6 +210,7 @@ int zs_init(const char *config, const char *software, const char *modules, event
     p=strtok(copy,";");
     while(p) { err=module_load(".",p); if(err) goto fail; p=strtok(NULL,";"); }
     copy=mem_deref(copy);
+    idle_sip_refs=mem_nrefs(uag_sip());
     err=bevent_register(event_cb,NULL); if(err) goto fail; ready_event=true;
     sip_set_trace_handler(uag_sip(),trace_cb);
     err=mqueue_alloc(&queue,queue_cb,NULL); if(err) goto fail;
@@ -193,6 +238,9 @@ int zs_run(void) {
 int zs_account(const char *uri, const char *user, const char *password, const char *display, const char *proxy, uint32_t expiry_seconds) {
     struct ua *ua=NULL; struct account *acc; int err;
     zs_disconnect();
+    /* The instance ID is engine-global (uag_cfg() is conf_config()->sip); each account sets
+       its own via zs_sip_outbound. */
+    conf_config()->sip.uuid[0]='\0';
     err=ua_alloc(&ua,uri); if(err) return err;
     acc=ua_account(ua);
     err=account_set_auth_user(acc,user); if(err) goto fail;
@@ -217,6 +265,18 @@ int zs_media_nat(const char *mnat, const char *server, const char *user, const c
     err=account_set_stun_user(acc,*user ? user : NULL); if(err) return err;
     return account_set_stun_pass(acc,*pass ? pass : NULL);
 }
+/* RFC 5626 SIP outbound for the current account; an empty instance leaves it off. The UA
+   then registers with reg-id and +sip.instance through its outbound proxy, and libre keeps
+   the flow alive only after a 2xx with Require: outbound (STUN on UDP, CRLF on TCP/TLS),
+   at the Flow-Timer interval or libre's default. libre has no manual interval. Without an
+   instance ID baresip adds neither gruu nor +sip.instance, as before. */
+int zs_sip_outbound(const char *instance) {
+    if (!current) return ENOENT;
+    if (!*instance) return 0;
+    if (strlen(instance) >= sizeof(conf_config()->sip.uuid)) return EINVAL;
+    str_ncpy(conf_config()->sip.uuid, instance, sizeof(conf_config()->sip.uuid));
+    return account_set_sipnat(ua_account(current), "outbound");
+}
 int zs_header(const char *name, const char *value) {
     struct pl n={name,strlen(name)}, v={value,strlen(value)};
     return current ? ua_add_custom_hdr(current,&n,&v) : ENOENT;
@@ -230,7 +290,15 @@ int zs_register(void) {
     /* With a nonzero interval, baresip only uses this fallback while
        registered. Direct accounts must keep matching their own username. */
     ua_set_catchall(current,true);
-    return ua_register(current);
+    if (flow_used) {
+        /* Registering again starts a new flow: retire the old one first. Its client
+           unregisters without an UNREGISTERING event, as the account stays applied. */
+        struct ua *ua=current;
+        current=NULL; ua_stop_register(ua); current=ua;
+        retire_flow();
+    }
+    if (flow_retiring) { register_deferred=true; return 0; }
+    return send_register();
 }
 /* Called synchronously on the engine thread at REGISTER_OK. */
 uint32_t zs_effective_expiry(void) {

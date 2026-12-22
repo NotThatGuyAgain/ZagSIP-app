@@ -637,6 +637,158 @@ fn registration_expiry_validates_and_persists_per_account() {
 }
 
 #[test]
+fn sip_outbound_is_off_for_existing_profiles_and_persists_per_account() {
+    let old = profile(json!({"server":"example.test","username":"1200"}));
+    assert!(!old.sip_outbound);
+    assert_eq!(account::addressing(&old).route, "");
+
+    let dir = tempfile::tempdir().unwrap();
+    save_with(dir.path(), json!({"sipOutbound":true})).unwrap();
+    assert!(account::load(dir.path()).sip_outbound);
+    // A second account keeps its own setting.
+    let other = serde_json::from_value(
+        json!({"server":"other.test","username":"1300","password":"secret"}),
+    )
+    .unwrap();
+    let id = account::create(dir.path(), other).unwrap();
+    let accounts = account::list(dir.path()).unwrap();
+    let saved = |id: &str| {
+        accounts
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .profile
+            .sip_outbound
+    };
+    assert!(!saved(&id));
+    assert!(saved(accounts.selected.as_deref().unwrap()));
+}
+
+#[test]
+fn sip_outbound_requires_registration_because_the_flow_is_the_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = save_with(
+        dir.path(),
+        json!({"sipOutbound":true,"registerAccount":false}),
+    )
+    .unwrap_err();
+    assert!(error.contains("SIP outbound needs registration"), "{error}");
+    save_with(dir.path(), json!({"sipOutbound":false,"registerAccount":false})).unwrap();
+}
+
+#[test]
+fn sip_outbound_routes_through_the_proxy_or_else_the_server() {
+    let direct = account::addressing(&profile(
+        json!({"server":"pbx.example.test:5080","username":"1200","transport":"tcp","sipOutbound":true}),
+    ));
+    assert_eq!(direct.aor, "sip:1200@pbx.example.test:5080;transport=tcp");
+    assert_eq!(direct.route, "sip:pbx.example.test:5080;transport=tcp");
+    let proxied = account::addressing(&profile(
+        json!({"server":"example.test","username":"1200","sipOutbound":true,"outboundProxy":"sip:edge.example.test;transport=tls"}),
+    ));
+    assert_eq!(proxied.route, "sip:edge.example.test;transport=tls");
+}
+
+/// The instance as baresip writes it in `<urn:uuid:...>`: a hyphenated lowercase UUID.
+#[cfg(feature = "test-fixture")]
+fn assert_uuid(instance: &str) {
+    assert_eq!(instance.len(), 36, "{instance}");
+    assert!(instance
+        .chars()
+        .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)));
+    assert_eq!(instance.matches('-').count(), 4, "{instance}");
+}
+
+#[cfg(feature = "test-fixture")]
+#[test]
+fn each_account_saves_its_own_random_sip_instance() {
+    let directory = tempfile::tempdir().unwrap();
+    let create = |user: &str| {
+        account::create(
+            directory.path(),
+            input(json!({"server":"example.test","username":user,"password":"secret"})),
+        )
+        .unwrap()
+    };
+    let one = create("1200");
+    let two = create("1300");
+    let copy = account::duplicate(directory.path(), &one, false).unwrap();
+    let instances = |dir: &std::path::Path| -> Vec<(String, String)> {
+        account::list(dir)
+            .unwrap()
+            .accounts
+            .into_iter()
+            .map(|a| (a.id, a.sip_instance))
+            .collect()
+    };
+    let saved = instances(directory.path());
+    assert_eq!(saved.len(), 3);
+    for (id, instance) in &saved {
+        assert_uuid(instance);
+        assert_eq!(&account::sip_instance(directory.path(), id).unwrap(), instance);
+    }
+    // Distinct per account, also for a copy, and kept by an edit (and a restart: each read
+    // is one).
+    let unique: std::collections::HashSet<_> = saved.iter().map(|(_, i)| i).collect();
+    assert_eq!(unique.len(), 3);
+    account::save_account(
+        directory.path(),
+        input(json!({"id":two,"name":"Renamed","server":"other.test","username":"1300","sipOutbound":true})),
+    )
+    .unwrap();
+    assert_eq!(instances(directory.path()), saved);
+    assert!(saved.iter().any(|(id, _)| id == &copy));
+}
+
+#[cfg(feature = "test-fixture")]
+#[test]
+fn migrated_installs_share_the_account_id_but_never_the_sip_instance() {
+    let installs: Vec<_> = (0..2)
+        .map(|_| {
+            let directory = tempfile::tempdir().unwrap();
+            legacy_profile(directory.path(), Some("legacy-secret"));
+            let accounts = account::list(directory.path()).unwrap();
+            let migrated = accounts.accounts[0].clone();
+            assert_uuid(&migrated.sip_instance);
+            // Stable on the next launch, and the credential stays under the same key.
+            let again = account::list(directory.path()).unwrap();
+            assert_eq!(again.accounts[0].sip_instance, migrated.sip_instance);
+            assert_eq!(password(directory.path(), &migrated.id), "legacy-secret");
+            (directory, migrated)
+        })
+        .collect();
+    assert_eq!(installs[0].1.id, installs[1].1.id);
+    assert_ne!(installs[0].1.sip_instance, installs[1].1.sip_instance);
+}
+
+#[cfg(feature = "test-fixture")]
+#[test]
+fn an_account_saved_before_sip_outbound_gets_an_instance_once() {
+    let installs: Vec<String> = (0..2)
+        .map(|_| {
+            let directory = tempfile::tempdir().unwrap();
+            // An install that migrated before instance IDs existed.
+            std::fs::write(
+                directory.path().join("accounts.json"),
+                json!({"version":2,"active":"legacy","accounts":[{"id":"legacy","name":"Lab","server":"pbx.example.test","username":"1200","sipOutbound":true}]}).to_string(),
+            )
+            .unwrap();
+            account::testing::seed_password(directory.path(), "legacy", "lab-secret");
+            // Reading alone leaves the file as it is.
+            assert_eq!(account::list(directory.path()).unwrap().accounts[0].sip_instance, "");
+            let instance = account::sip_instance(directory.path(), "legacy").unwrap();
+            assert_uuid(&instance);
+            assert_eq!(account::sip_instance(directory.path(), "legacy").unwrap(), instance);
+            assert_eq!(account::list(directory.path()).unwrap().accounts[0].sip_instance, instance);
+            assert_eq!(password(directory.path(), "legacy"), "lab-secret");
+            instance
+        })
+        .collect();
+    assert_ne!(installs[0], installs[1]);
+}
+
+#[test]
 fn existing_profiles_keep_media_traversal_off() {
     let old = profile(json!({"server":"example.test","username":"1200"}));
     assert_eq!(old.media_traversal, "off");
