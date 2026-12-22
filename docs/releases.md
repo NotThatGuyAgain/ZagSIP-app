@@ -8,7 +8,7 @@ The `Release installers` GitHub Actions workflow builds these downloads:
 - `ZagSIP-<version>-macos-x86_64.dmg`: Intel, macOS 15+.
 - A SHA-256 checksum file beside each download.
 
-Desktop packages include the embedded SIP engine, static OpenSSL, certificates, ring sounds and required license notices. Windows packages include the app-local Microsoft C++ runtime; end users do not need Rust, Node.js, Visual Studio or a separate baresip installation. The optional MCP adapter still needs the source checkout and Node dependencies described in the main README; it is not bundled in these installers.
+Desktop packages include the embedded SIP engine, static OpenSSL, certificates, ring sounds and required license notices. Windows packages include the app-local Microsoft C++ runtime; end users do not need Rust, Node.js, Visual Studio or a separate baresip installation. The optional MCP adapter still needs the source checkout and Node dependencies described in [AI access](mcp.md); it is not bundled in these installers.
 
 ## Download a build
 
