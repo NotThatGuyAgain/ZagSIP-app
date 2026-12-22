@@ -1,0 +1,33 @@
+{
+  "name": "zagsip",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "desktop": "cargo run --manifest-path native/Cargo.toml -j 1",
+    "desktop:build": "cargo build --manifest-path native/Cargo.toml --release -j 1",
+    "release:windows": "powershell -NoProfile -File scripts/package-windows-release.ps1",
+    "release:macos": "bash scripts/package-macos-release.sh",
+    "icons": "node scripts/generate-icons.mjs",
+    "version:bump": "node scripts/release-version.mjs",
+    "version:check": "node scripts/release-version.mjs --check",
+    "test:release": "node --test tests/release-version.test.mjs",
+    "mcp": "tsx mcp/index.ts",
+    "test": "tsx --test tests/mcp.test.ts",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --no-default-features --features test-fixture -j 2",
+    "check:native": "cargo check --manifest-path native/Cargo.toml -j 1",
+    "test:desktop": "cargo run --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture -j 1 -- --self-test artifacts/native-smoke --fixture-intents"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/node": "^22.10.0",
+    "prettier": "^3.9.10",
+    "tsx": "^4.20.0",
+    "typescript": "~5.7.2"
+  }
+}

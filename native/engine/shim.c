@@ -1,0 +1,276 @@
+/* Pin-specific API stays in C. No upstream layouts/enums/varargs cross into Rust. */
+#include <string.h>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4115 4100)
+#endif
+#include <re.h>
+#include <baresip.h>
+#ifdef _MSC_VER
+#undef warning
+#pragma warning(pop)
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+struct zs_event {
+    int kind;
+    const char *name, *id, *peer, *aor, *text;
+    int outgoing;
+    size_t len;
+    const char *src_ip, *dst_ip;
+    uint16_t src_port, dst_port;
+    uint64_t captured_at_us;
+};
+typedef void (event_h)(const struct zs_event *, void *);
+typedef void (command_h)(void *, void *);
+typedef int (stopping_h)(void *);
+static struct ua *current;
+static uint32_t requested_expiry;
+static struct play *tone;
+static event_h *host_event;
+static command_h *host_command;
+static stopping_h *host_stopping;
+static void *host;
+static bool ready_re, ready_conf, ready_async, ready_baresip, ready_ua, ready_event;
+static struct config pristine;
+static struct mqueue *queue;
+static struct tmr stop_timer;
+static struct tmr admission_timer;
+#ifdef ZAGSIP_TEST_FIXTURE
+static struct tmr fault_timer;
+static uint64_t fault_after_ms;
+static int fault_error, reject_queue;
+void zs_test_configure(uint64_t after_ms, int reject) {
+    fault_after_ms=after_ms; reject_queue=reject; fault_error=0;
+}
+static void fail_loop(void *arg) { (void)arg; fault_error=EIO; re_cancel(); }
+#endif
+static void exited(void *arg) { (void)arg; re_cancel(); }
+static void force_stop(void *arg) { (void)arg; ua_stop_all(true); }
+void zs_stop(void) {
+    current=NULL;
+    tone=mem_deref(tone);
+    tmr_start(&stop_timer,1500,force_stop,NULL);
+    ua_stop_all(false);
+}
+/* Independent of the command queue: even a broken/full wake socket cannot
+   strand shutdown admission. All libre calls still run on the engine thread. */
+static void poll_shutdown(void *arg) {
+    (void)arg;
+    if (host_stopping(host)) zs_stop();
+    else tmr_start(&admission_timer,50,poll_shutdown,NULL);
+}
+static void event_cb(enum bevent_ev ev, struct bevent *e, void *arg) {
+    struct ua *ua = bevent_get_ua(e);
+    struct call *call = bevent_get_call(e);
+    struct zs_event out = {0};
+    (void)arg;
+    if (!current || ua != current) return; /* Reject events from retired account generations. */
+    out.kind=1; out.name=bevent_str(ev); out.text=bevent_get_text(e);
+    out.aor=account_aor(ua_account(ua));
+    if (call) { out.id=call_id(call); out.peer=call_peeruri(call); out.outgoing=call_is_outgoing(call); }
+    if (ev == BEVENT_CALL_INCOMING) {
+        (void)play_file(&tone, baresip_player(), "ring.wav", -1, NULL, NULL);
+    }
+    if (ev == BEVENT_CALL_RINGING) {
+        (void)play_file(&tone, baresip_player(), "ringback.wav", -1, NULL, NULL);
+    }
+    if (ev == BEVENT_CALL_ESTABLISHED || ev == BEVENT_CALL_CLOSED) tone=mem_deref(tone);
+    if (ev == BEVENT_CALL_ESTABLISHED && call) (void)uag_hold_others(call);
+    if (host_event) host_event(&out,host);
+}
+static uint64_t capture_time_us(void) {
+#ifdef _WIN32
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    uint64_t ticks = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    /* FILETIME counts 100 ns ticks since 1601. */
+    return (ticks - 116444736000000000ULL) / 10;
+#else
+    return tmr_jiffies_rt_usec();
+#endif
+}
+
+static void trace_cb(bool tx, enum sip_transp tp, const struct sa *src, const struct sa *dst, const uint8_t *pkt, size_t len, void *arg) {
+    struct zs_event out={0};
+    char src_ip[64], dst_ip[64];
+    (void)arg;
+    if (len>128*1024) return;
+    out.captured_at_us = capture_time_us();
+    if (src && sa_isset(src, SA_PORT) && !sa_ntop(src, src_ip, sizeof(src_ip))) {
+        out.src_ip = src_ip;
+        out.src_port = sa_port(src);
+    }
+    if (dst && sa_isset(dst, SA_PORT) && !sa_ntop(dst, dst_ip, sizeof(dst_ip))) {
+        out.dst_ip = dst_ip;
+        out.dst_port = sa_port(dst);
+    }
+    out.kind=2; out.name=sip_transp_name(tp); out.text=(const char *)pkt; out.len=len; out.outgoing=tx;
+    if (host_event) host_event(&out,host);
+}
+static void log_cb(uint32_t level, const char *msg) {
+    struct zs_event out={0}; out.kind=3; out.name=level>=LEVEL_WARN ? "warn":"info"; out.text=msg;
+    if (host_event) host_event(&out,host);
+}
+static struct log logger = {{0},log_cb};
+static void queue_cb(int id, void *data, void *arg) { (void)id; (void)arg; host_command(data,host); }
+void zs_disconnect(void) {
+    struct ua *old=current; current=NULL; tone=mem_deref(tone);
+    /* ua_destroy/sipreg's destructor own unregistering. Sending another
+       unregister while REGISTER is pending creates two replies to retired state. */
+    if (old) {
+        (void)account_set_auth_pass(ua_account(old),NULL);
+        (void)account_set_stun_pass(ua_account(old),NULL);
+        ua_destroy(old);
+    }
+}
+void zs_close(void) {
+    tmr_cancel(&admission_timer);
+#ifdef ZAGSIP_TEST_FIXTURE
+    tmr_cancel(&fault_timer);
+#endif
+    tmr_cancel(&stop_timer);
+    zs_disconnect();
+    queue=mem_deref(queue);
+    if (ready_event) bevent_unregister(event_cb);
+    if (ready_ua) { sip_set_trace_handler(uag_sip(),NULL); uag_set_exit_handler(NULL,NULL); ua_close(); }
+    module_app_unload();
+    if (ready_conf) conf_close();
+    if (ready_baresip) baresip_close();
+    mod_close();
+    if (ready_async) re_thread_async_close();
+    log_unregister_handler(&logger);
+    if (ready_re) libre_close();
+    *conf_config()=pristine;
+    host_event=NULL; host_command=NULL; host_stopping=NULL; host=NULL;
+    ready_event=ready_ua=ready_baresip=ready_async=ready_conf=ready_re=false;
+}
+int zs_init(const char *config, const char *software, const char *modules, event_h *eh, command_h *ch, stopping_h *sh, void *ctx, void **out) {
+    int err; char *copy=NULL, *p;
+    pristine=*conf_config(); host_event=eh; host_command=ch; host_stopping=sh; host=ctx;
+    log_enable_stdout(false); log_enable_color(false); log_register_handler(&logger);
+    err=libre_init(); if(err) goto fail; ready_re=true;
+    err=conf_configure_buf((const uint8_t *)config,strlen(config)); if(err) goto fail; ready_conf=true;
+    err=re_thread_async_init(4); if(err) goto fail; ready_async=true;
+    err=baresip_init(conf_config()); if(err) goto fail; ready_baresip=true;
+    /* Upstream excludes loopback from automatic interface discovery. Retain
+       normal interfaces and add it before ua_init allocates SIP transports. */
+    { struct sa local; err=sa_set_str(&local,"127.0.0.1",0);
+      if(!err) err=net_add_address(baresip_network(),&local);
+      if(err) goto fail; }
+    err=ua_init(software,true,true,true); if(err) goto fail; ready_ua=true;
+    uag_set_exit_handler(exited,NULL);
+    err=str_dup(&copy,modules); if(err) goto fail;
+    p=strtok(copy,";");
+    while(p) { err=module_load(".",p); if(err) goto fail; p=strtok(NULL,";"); }
+    copy=mem_deref(copy);
+    err=bevent_register(event_cb,NULL); if(err) goto fail; ready_event=true;
+    sip_set_trace_handler(uag_sip(),trace_cb);
+    err=mqueue_alloc(&queue,queue_cb,NULL); if(err) goto fail;
+    tmr_start(&admission_timer,50,poll_shutdown,NULL);
+#ifdef ZAGSIP_TEST_FIXTURE
+    if (fault_after_ms) tmr_start(&fault_timer,fault_after_ms,fail_loop,NULL);
+#endif
+    *out=queue; return 0;
+fail:
+    mem_deref(copy); zs_close(); return err;
+}
+int zs_push(void *q, void *data) {
+#ifdef ZAGSIP_TEST_FIXTURE
+    if (reject_queue) return EIO;
+#endif
+    return mqueue_push(q,0,data);
+}
+int zs_run(void) {
+    int err=re_main(NULL);
+#ifdef ZAGSIP_TEST_FIXTURE
+    if (!err) err=fault_error;
+#endif
+    return err;
+}
+int zs_account(const char *uri, const char *user, const char *password, const char *display, const char *proxy, uint32_t expiry_seconds) {
+    struct ua *ua=NULL; struct account *acc; int err;
+    zs_disconnect();
+    err=ua_alloc(&ua,uri); if(err) return err;
+    acc=ua_account(ua);
+    err=account_set_auth_user(acc,user); if(err) goto fail;
+    err=account_set_auth_pass(acc,*password ? password : NULL); if(err) goto fail;
+    err=account_set_display_name(acc,display); if(err) goto fail;
+    if (*proxy) { err=account_set_outbound(acc,proxy,0); if(err) goto fail; }
+    current=ua; requested_expiry=expiry_seconds; return 0;
+fail:
+    account_set_auth_pass(acc,NULL); ua_destroy(ua); return err;
+}
+/* Media NAT for the current account; an empty module leaves it off. Credentials go
+   through setters only, so they never appear in a URI, log line or SIP message. The
+   pinned modules accept: stun = stun: over UDP; turn = turn: over UDP or TCP (with
+   user and password); ice = optional stun:/turn: server over UDP. */
+int zs_media_nat(const char *mnat, const char *server, const char *user, const char *pass) {
+    struct account *acc; int err;
+    if (!current) return ENOENT;
+    if (!*mnat) return 0;
+    acc=ua_account(current);
+    err=account_set_medianat(acc,mnat); if(err) return err;
+    err=account_set_stun_uri(acc,*server ? server : NULL); if(err) return err;
+    err=account_set_stun_user(acc,*user ? user : NULL); if(err) return err;
+    return account_set_stun_pass(acc,*pass ? pass : NULL);
+}
+int zs_header(const char *name, const char *value) {
+    struct pl n={name,strlen(name)}, v={value,strlen(value)};
+    return current ? ua_add_custom_hdr(current,&n,&v) : ENOENT;
+}
+int zs_register(void) {
+    int err;
+    if (!current) return ENOENT;
+    if (!requested_expiry) return 0;
+    err=account_set_regint(ua_account(current),requested_expiry);
+    if (err) return err;
+    /* With a nonzero interval, baresip only uses this fallback while
+       registered. Direct accounts must keep matching their own username. */
+    ua_set_catchall(current,true);
+    return ua_register(current);
+}
+/* Called synchronously on the engine thread at REGISTER_OK. */
+uint32_t zs_effective_expiry(void) {
+    struct odict *state = NULL;
+    uint64_t expiry = 0;
+    if (current && !odict_alloc(&state, 8) && !ua_state_json_api(state, current)) {
+        const struct odict *reg = odict_get_object(state, "registration");
+        if (reg) (void)odict_get_number(reg, &expiry, "expires");
+    }
+    mem_deref(state);
+    return (uint32_t)expiry;
+}
+int zs_registered(void) { return current && ua_isregistered(current); }
+int zs_call(int op, const char *id, const char *value, int on) {
+    struct call *call; int err=0; char *target=NULL; const char *digit;
+    if(!current) return ENOENT;
+    if(op==1) {
+        struct pl uri={value,strlen(value)};
+        err=account_uri_complete_strdup(ua_account(current),&target,&uri);
+        if(!err) err=ua_connect(current,NULL,NULL,target,VIDMODE_OFF);
+        mem_deref(target); return err;
+    }
+    call=*id ? uag_call_find(id) : NULL;
+    if (!*id && op==3) {
+        struct le *le;
+        /* A pending outbound cancellation must never select a newer incoming call. */
+        LIST_FOREACH(ua_calls(current),le) {
+            struct call *candidate=le->data;
+            if (call_is_outgoing(candidate)) { call=candidate; break; }
+        }
+    }
+    if(!call) return ENOENT;
+    switch(op) {
+    case 2: tone=mem_deref(tone); return ua_hold_answer(current,call,VIDMODE_OFF);
+    case 3: ua_hangup(current,call,0,NULL); return 0;
+    case 4: return call_hold(call,on!=0);
+    case 5: audio_mute(call_audio(call),on!=0); return 0;
+    case 6:
+        for(digit=value; *digit && !err; ++digit) { err=call_send_digit(call,*digit); if(!err) err=call_send_digit(call,0x04); }
+        return err;
+    default: return EINVAL;
+    }
+}

@@ -1,0 +1,55 @@
+[package]
+name = "zagsip"
+version = "0.1.0"
+description = "Native SIP client"
+edition = "2021"
+default-run = "zagsip"
+
+[lib]
+name = "zagsip_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zagsip"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "zagsip-mcp-fixture"
+path = "tests/support/mcp_fixture.rs"
+required-features = ["test-fixture"]
+
+[features]
+default = ["desktop", "embedded-engine"]
+desktop = ["dep:gpui", "dep:gpui_ce_platform", "dep:rfd", "dep:arboard", "dep:winresource"]
+test-fixture = []
+embedded-engine = ["dep:cmake", "dep:cc"]
+
+[build-dependencies]
+cmake = { version = "0.1", optional = true }
+cc = { version = "1", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", optional = true }
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+if-addrs = "0.14"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "image-default-formats"], optional = true }
+gpui_ce_platform = { version = "0.3.0", optional = true }
+rfd = { version = "0.17", optional = true }
+arboard = { version = "3.7", default-features = false, optional = true }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+md5 = "0.8"
+hmac = "0.12"
+sha1 = "0.10"

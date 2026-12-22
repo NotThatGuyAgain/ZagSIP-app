@@ -1,0 +1,201 @@
+name: Release installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump (none builds packages without creating a release)'
+        type: choice
+        required: true
+        default: none
+        options: [none, patch, minor, major]
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.release.outputs.ref }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm run test:release
+      - name: Prepare version and pin the release commit
+        id: release
+        shell: bash
+        env:
+          BUMP: ${{ inputs.bump || 'none' }}
+        run: |
+          set -euo pipefail
+          npm run version:check
+          tag=''
+          if [[ "$BUMP" != 'none' ]]; then
+            if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+              echo '::error::Version bumps must run on main. Merge approved features first.'
+              exit 1
+            fi
+            if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+              echo '::error::main advanced before preparation. Start a new workflow run.'
+              exit 1
+            fi
+            npm run version:bump -- "$BUMP"
+            version=$(node -p "require('./package.json').version")
+            tag="v$version"
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              echo "::error::Tag $tag already exists. Release versions cannot be reused."
+              exit 1
+            fi
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add package.json package-lock.json native/Cargo.toml native/Cargo.lock
+            git commit -m "Release $tag"
+            git tag -a "$tag" -m "ZagSIP $version"
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
+          elif [[ "$GITHUB_REF_TYPE" == 'tag' ]]; then
+            version=$(node -p "require('./package.json').version")
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo '::error::Tag must match the version in all four version files.'
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo '::error::Release tags must point to a commit on main.'
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ -n "$tag" ]]; then
+            echo "### Preparing $tag" >> "$GITHUB_STEP_SUMMARY"
+            echo 'All packages will use this commit. A draft release is created after all checks and builds pass.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '### Build only: no version change, tag or GitHub Release' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  verify:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - name: Check release versions
+        run: npm run version:check
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:native
+
+  windows:
+    needs: [prepare, verify]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - name: Install packaging prerequisites
+        run: choco install openssl innosetup --no-progress -y
+      - run: ./scripts/prepare-embedded-engine.ps1
+      - name: Verify embedded engine lifecycle
+        run: cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
+      - name: Build desktop
+        run: cargo build --manifest-path native/Cargo.toml --release --locked -j 2
+      - name: Create installer and portable ZIP
+        run: ./scripts/package-windows-release.ps1
+      - name: Launch the extracted desktop package
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem artifacts/releases/*-portable.zip | Select-Object -First 1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath artifacts/portable-smoke
+          $app = Start-Process -FilePath (Join-Path (Get-Location) 'artifacts/portable-smoke/zagsip.exe') -ArgumentList @('--self-test', 'artifacts/release-smoke') -WindowStyle Hidden -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "Packaged desktop smoke failed: $($app.ExitCode)" }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-installers
+          path: artifacts/releases/*
+          if-no-files-found: error
+
+  macos:
+    needs: [prepare, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - name: Prepare native dependencies
+        run: |
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - run: bash scripts/prepare-embedded-engine.sh
+      - name: Verify embedded engine lifecycle
+        run: cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
+      - name: Build desktop
+        run: cargo build --manifest-path native/Cargo.toml --release --locked -j 2
+      - name: Bundle app and disk image
+        run: bash scripts/package-macos-release.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos-${{ matrix.arch }}-installer
+          path: artifacts/releases/*
+          if-no-files-found: error
+
+  release:
+    if: needs.prepare.outputs.tag != ''
+    needs: [prepare, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: '*installer*'
+          merge-multiple: true
+          path: release
+      - name: Create a draft release with all installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" release/* --verify-tag --draft --title "ZagSIP $RELEASE_TAG" --generate-notes

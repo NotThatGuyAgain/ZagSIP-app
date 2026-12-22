@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- ZagSIP mark: a SIP call flow drawn as a Z between two endpoints (INVITE, 200 OK, ACK). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22343f"/>
+      <stop offset="1" stop-color="#16242d"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#tile)"/>
+  <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#fff" stroke-opacity=".08" stroke-width="8"/>
+  <g id="mark">
+    <path d="M152 96v320M360 96v320" stroke="#fff" stroke-opacity=".22" stroke-width="16" stroke-linecap="round"/>
+    <path d="M152 168h208L152 344h208" fill="none" stroke="#fff" stroke-width="48" stroke-linejoin="round"/>
+    <circle cx="152" cy="168" r="44" fill="#34d399"/>
+    <circle cx="360" cy="344" r="44" fill="#34d399"/>
+  </g>
+</svg>

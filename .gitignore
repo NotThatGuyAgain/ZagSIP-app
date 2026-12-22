@@ -1,0 +1,13 @@
+node_modules/
+dist/
+native/target/
+native/gen/
+*.local
+*.tmp
+engine/local/
+.env
+*.log
+*.tsbuildinfo
+test-results/
+playwright-report/
+artifacts/

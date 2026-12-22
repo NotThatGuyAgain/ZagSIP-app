@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "design-skills": {
+      "source": {
+        "source": "github",
+        "repo": "cuellarfr/design-skills"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "design-skills@design-skills": true
+  }
+}

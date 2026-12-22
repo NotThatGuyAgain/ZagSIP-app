@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Pixel-aligned ZagSIP mark for 20-32px: no lifelines, bars on whole pixels. -->
+  <rect width="24" height="24" rx="5.5" fill="#1c2c36"/>
+  <path d="M7 7.5h10L7 16.5h10" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="7" cy="7.5" r="2.5" fill="#34d399"/>
+  <circle cx="17" cy="16.5" r="2.5" fill="#34d399"/>
+</svg>
