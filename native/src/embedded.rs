@@ -223,6 +223,8 @@ extern "C" {
         password: *const c_char,
     ) -> i32;
     fn zs_sip_outbound(instance: *const c_char) -> i32;
+    fn zs_media_security(policy: i32) -> i32;
+    fn zs_media_required() -> i32;
     fn zs_effective_expiry() -> u32;
     fn zs_register() -> i32;
     fn zs_registered() -> i32;
@@ -304,6 +306,10 @@ extern "C" fn event_cb(event: *const Event, ctx: *mut c_void) {
                     live.insert(id);
                 }
                 drop(live);
+                // Without a negotiated key such a call has no audio, rather than plain RTP.
+                if message["type"] == "CALL_ESTABLISHED" && zs_media_required() != 0 {
+                    message["srtpRequired"] = json!(true);
+                }
                 if message["type"] == "REGISTER_OK" {
                     let expiry = zs_effective_expiry();
                     if expiry > 0 {
@@ -451,7 +457,7 @@ unsafe fn perform(intent: Intent, shared: &Shared) -> Result<Reply, EngineError>
                 return Err(e);
             }
             SIP_FLOW.with_borrow_mut(|f| f.reset(profile.sip_outbound));
-            for header in profile.headers {
+            for header in &profile.headers {
                 let name = cstr(&header.name)?;
                 let value = cstr(&header.value)?;
                 if let Err(e) = check(zs_header(name.as_ptr(), value.as_ptr())) {
@@ -471,6 +477,14 @@ unsafe fn perform(intent: Intent, shared: &Shared) -> Result<Reply, EngineError>
                 return Err(EngineError::Rejected(format!(
                     "The SIP engine cannot use the {} media traversal settings (error {code}). Check the traversal server and mode.",
                     nat.module.to_uppercase()
+                )));
+            }
+            // Fail closed: an account whose policy cannot be set must not place calls.
+            let code = zs_media_security(crate::account::media_security(&profile.media_encryption));
+            if code != 0 {
+                zs_disconnect();
+                return Err(EngineError::Rejected(format!(
+                    "The SIP engine cannot use the SRTP setting (error {code})."
                 )));
             }
         }

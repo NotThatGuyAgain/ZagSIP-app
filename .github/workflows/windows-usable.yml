@@ -10,13 +10,15 @@ jobs:
   fixture:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - run: npm ci
@@ -28,31 +30,33 @@ jobs:
       - run: npm test
       - run: npm run test:native
       - name: Verify native screens with intent fixture (no C dependencies)
-        run: cargo run --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture -j 1 -- --self-test artifacts/native-smoke --fixture-intents
+        run: cargo run --manifest-path native/Cargo.toml --locked --no-default-features --features desktop,test-fixture -j 1 -- --self-test artifacts/native-smoke --fixture-intents
   desktop:
     runs-on: windows-2022
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - name: Install OpenSSL development files
-        run: choco install openssl --no-progress -y
+        run: choco install openssl --version 4.1.1 --no-progress -y
       - name: Prepare pinned sources, licenses, trust and audio assets
         shell: pwsh
         run: ./scripts/prepare-embedded-engine.ps1
       - name: Check embedded lifecycle and build shipping desktop
         run: |
-          cargo test --manifest-path native/Cargo.toml --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
-          cargo build --manifest-path native/Cargo.toml --release -j 2
+          cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
+          cargo build --manifest-path native/Cargo.toml --release --locked -j 2
       - name: Package desktop without engine executable or OpenSSL DLLs
         shell: pwsh
         run: ./scripts/package-native.ps1 -Executable native/target/release/zagsip.exe
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ZagSIP-windows-x64
           path: artifacts/ZagSIP-windows-x64

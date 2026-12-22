@@ -1,7 +1,8 @@
 [package]
 name = "zagsip"
-version = "0.2.0"
+version = "0.2.1"
 description = "Native SIP client"
+license = "Apache-2.0"
 edition = "2021"
 default-run = "zagsip"
 
@@ -37,7 +38,7 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 if-addrs = "0.14"
 regex = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

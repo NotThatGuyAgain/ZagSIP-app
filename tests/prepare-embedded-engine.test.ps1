@@ -36,7 +36,10 @@ try {
         Set-Content -LiteralPath (Join-Path $ssl $file) -Value 'fixture OpenSSL'
     }
     $assets = Join-Path $fixture 'assets'
-    & $prepare -SourceDirectory $sources -AssetDirectory $assets
+    $caFixture = Join-Path $fixture 'ca-fixture'
+    Set-Content -LiteralPath $caFixture -Value 'fixture CA bundle'
+    $caHash = (Get-FileHash -LiteralPath $caFixture -Algorithm SHA256).Hash
+    & $prepare -SourceDirectory $sources -AssetDirectory $assets -CaBundleSha256 $caHash
     if ((Get-Content (Join-Path $assets 'OPENSSL-LICENSE.txt')) -ne 'fixture OpenSSL') { throw 'OpenSSL license was not packaged' }
     if ($env:OPENSSL_ROOT_DIR -ne $ssl) { throw 'Cargo did not receive the detected OpenSSL directory' }
     if ((Get-Content $env:GITHUB_ENV) -notcontains "OPENSSL_ROOT_DIR=$ssl") { throw 'Later Actions steps did not receive the OpenSSL directory' }
@@ -45,20 +48,33 @@ try {
     $legacy = Join-Path $env:ProgramFiles 'OpenSSL-Win64'
     Move-Item -LiteralPath $ssl -Destination $legacy
     $env:OPENSSL_ROOT_DIR = $null
-    & $prepare -SourceDirectory $sources -AssetDirectory $assets
+    & $prepare -SourceDirectory $sources -AssetDirectory $assets -CaBundleSha256 $caHash
     if ($env:OPENSSL_ROOT_DIR -ne $legacy) { throw 'Legacy installer layout was not detected' }
     Write-Output 'PASS: legacy installer layout remains supported'
 
     $custom = Join-Path $fixture 'custom OpenSSL'
     Move-Item -LiteralPath $legacy -Destination $custom
     $env:OPENSSL_ROOT_DIR = $custom
-    & $prepare -SourceDirectory $sources -AssetDirectory $assets
+    & $prepare -SourceDirectory $sources -AssetDirectory $assets -CaBundleSha256 $caHash
     if ($env:OPENSSL_ROOT_DIR -ne $custom) { throw 'Explicit OPENSSL_ROOT_DIR was ignored' }
     Write-Output 'PASS: custom OPENSSL_ROOT_DIR is respected'
 
-    Remove-Item -LiteralPath (Join-Path $custom 'lib/VC/x64/MD/libcrypto_static.lib')
+    $bundle = Join-Path $assets 'ca-bundle.crt'
+    Set-Content -LiteralPath $bundle -Value 'earlier verified bundle'
     $rejected = $false
     try { & $prepare -SourceDirectory $sources -AssetDirectory $assets }
+    catch {
+        if ($_.Exception.Message -notmatch 'pinned SHA-256') { throw }
+        $rejected = $true
+    }
+    if (-not $rejected) { throw 'A CA bundle with the wrong hash was accepted' }
+    if ((Get-Content $bundle) -ne 'earlier verified bundle') { throw 'A rejected CA bundle replaced the verified one' }
+    if (Test-Path -LiteralPath (Join-Path $assets 'ca-bundle.download')) { throw 'A rejected CA bundle was left behind' }
+    Write-Output 'PASS: a CA bundle that does not match the pinned hash is rejected'
+
+    Remove-Item -LiteralPath (Join-Path $custom 'lib/VC/x64/MD/libcrypto_static.lib')
+    $rejected = $false
+    try { & $prepare -SourceDirectory $sources -AssetDirectory $assets -CaBundleSha256 $caHash }
     catch {
         if ($_.Exception.Message -notmatch 'libcrypto_static.lib') { throw }
         $rejected = $true

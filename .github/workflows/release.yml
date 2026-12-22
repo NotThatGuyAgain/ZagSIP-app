@@ -28,10 +28,10 @@ jobs:
       ref: ${{ steps.release.outputs.ref }}
       tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - run: npm run test:release
@@ -91,15 +91,17 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - name: Check release versions
@@ -113,15 +115,20 @@ jobs:
     needs: [prepare, verify]
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - name: Install packaging prerequisites
-        run: choco install openssl innosetup --no-progress -y
+        run: |
+          choco install openssl --version 4.1.1 --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "OpenSSL install failed: $LASTEXITCODE" }
+          choco install innosetup --version 6.7.1 --no-progress -y
       - run: ./scripts/prepare-embedded-engine.ps1
       - name: Verify embedded engine lifecycle
         run: cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
@@ -136,7 +143,7 @@ jobs:
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath artifacts/portable-smoke
           $app = Start-Process -FilePath (Join-Path (Get-Location) 'artifacts/portable-smoke/zagsip.exe') -ArgumentList @('--self-test', 'artifacts/release-smoke') -WindowStyle Hidden -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Packaged desktop smoke failed: $($app.ExitCode)" }
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: windows-installers
           path: artifacts/releases/*
@@ -156,17 +163,19 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - name: Prepare native dependencies
         run: |
-          brew install openssl@3
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          bash scripts/build-openssl.sh "$RUNNER_TEMP/openssl"
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
       - run: bash scripts/prepare-embedded-engine.sh
       - name: Verify embedded engine lifecycle
         run: cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features embedded-engine --test embedded -j 2 -- --test-threads=1
@@ -174,7 +183,7 @@ jobs:
         run: cargo build --manifest-path native/Cargo.toml --release --locked -j 2
       - name: Bundle app and disk image
         run: bash scripts/package-macos-release.sh
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: macos-${{ matrix.arch }}-installer
           path: artifacts/releases/*
@@ -187,7 +196,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: '*installer*'
           merge-multiple: true

@@ -328,6 +328,7 @@ impl Runtime {
                             register_account: account.profile.register_account,
                             has_credential: account.profile.has_password,
                             media_traversal: account.profile.media_traversal.clone(),
+                            media_encryption: account.profile.media_encryption.clone(),
                             has_traversal_credential: account.profile.has_traversal_password,
                             credential_error: account.credential_error.clone(),
                             selected: accounts.is_selected(&account.id),
@@ -906,11 +907,15 @@ impl Runtime {
             }
         };
         log.account = data.event_account.clone();
-        let live = data
+        let call = data
             .snapshot
             .calls
-            .iter()
-            .any(|c| Some(&c.id) == log.call_id.as_ref() && c.state != "ended");
+            .iter_mut()
+            .find(|c| Some(&c.id) == log.call_id.as_ref() && c.state != "ended");
+        let live = call.is_some();
+        if let (Some(call), Some(transport)) = (call, &log.transport) {
+            call.signaling_transport = Some(transport.clone());
+        }
         self.captures.message(&log, live);
         let apply = was_busy
             && (data.snapshot.account_apply.is_pending() || data.snapshot.queued_account.is_some())

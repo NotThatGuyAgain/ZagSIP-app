@@ -67,7 +67,7 @@ export function createServer(dispatch: Dispatch) {
     "list_sip_accounts",
     {
       description:
-        "List saved SIP accounts by stable ID with local label, SIP identity, credential availability, media traversal mode (off, stun, turn, or ice) with TURN credential availability, and selected/active/pending state. Passwords, TURN servers and usernames, and custom header values are never returned.",
+        "List saved SIP accounts by stable ID with local label, SIP identity, credential availability, media traversal mode (off, stun, turn, or ice) with TURN credential availability, audio encryption policy (mediaEncryption: off, optional, or required SRTP; a call's mediaSecurity shows what was negotiated), and selected/active/pending state. Passwords, TURN servers and usernames, and custom header values are never returned.",
       inputSchema: {},
       annotations: read,
     },

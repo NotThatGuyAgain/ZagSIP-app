@@ -57,6 +57,26 @@ static CREDENTIAL_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// SDP keying material: SDES `a=crypto` (RFC 4568), `a=key-mgmt` (RFC 4567) and `k=`. The value
+// runs through folded lines, which SDP does not allow but a lenient peer might accept.
+static SDP_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?imR)(?:a=(crypto|key-mgmt):|(?:^|\\[rn])[ \t]*k=)([^\r\n]*(?:(?:\r\n|\r|\n)[ \t]+[^\r\n]*)*)",
+    )
+    .unwrap()
+});
+// A complete crypto attribute whose only secrets are its `inline:` keys. Anything else, such
+// as FEC_KEY or an unknown parameter, hides the whole value.
+static CRYPTO: LazyLock<Regex> = LazyLock::new(|| {
+    const KEY: &str = r"inline:[A-Za-z0-9+/]+={0,2}(?:\|(?:2\^)?[0-9]+)?(?:\|[0-9]+:[0-9]+)?";
+    Regex::new(&format!(
+        r"(?i)^[0-9]{{1,9}} +[A-Z0-9_]+ +{KEY}(?:;{KEY})*(?: +(?:KDR=[0-9]+|WSH=[0-9]+|UNENCRYPTED_SRTP|UNENCRYPTED_SRTCP|UNAUTHENTICATED_SRTP))*[ \t]*$"
+    ))
+    .unwrap()
+});
+static INLINE_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)inline:([A-Za-z0-9+/]+={0,2})").unwrap());
+
 // RFC 3261 auth-param grammar. Only complete lists of token or quoted-string values are parsed;
 // anything else makes `auth_value` give up so the whole header value is redacted.
 const TOKEN: &str = r"[A-Za-z0-9.!%*_+'`~-]+";
@@ -115,7 +135,7 @@ enum AuthHeader {
 fn contains_credential(value: &str) -> bool {
     // Escapes can disguise a password or turn into delimiters when decoded.
     // Check both spellings and keep the original for display if safe.
-    let matches = |s: &str| CREDENTIAL_KEY.is_match(s) || URI_PASSWORD.is_match(s);
+    let matches = |s: &str| CREDENTIAL_KEY.is_match(s) || URI_PASSWORD.is_match(s) || SDP_KEY.is_match(s);
     matches(value) || (value.contains('\\') && matches(&QUOTED_PAIR.replace_all(value, "$1")))
 }
 
@@ -203,6 +223,31 @@ fn credential_values(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
+/// Ranges of SDP keying material. A well-formed crypto line keeps its tag, suite, lifetime,
+/// MKI and session parameters visible.
+fn sdp_keys(text: &str) -> Vec<Range<usize>> {
+    let mut keys = Vec::new();
+    for line in SDP_KEY.captures_iter(text) {
+        let Some(value) = line.get(2).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let crypto = line
+            .get(1)
+            .is_some_and(|name| name.as_str().eq_ignore_ascii_case("crypto"));
+        if crypto && CRYPTO.is_match(value.as_str()) {
+            keys.extend(
+                INLINE_KEY
+                    .captures_iter(value.as_str())
+                    .filter_map(|key| key.get(1))
+                    .map(|key| value.start() + key.start()..value.start() + key.end()),
+            );
+        } else {
+            keys.push(value.range());
+        }
+    }
+    keys
+}
+
 fn redact_stripped(text: &str) -> Option<String> {
     redact_packet(text).map(|(raw, _)| raw)
 }
@@ -217,6 +262,7 @@ fn redact_packet(text: &str) -> Option<(String, Option<&str>)> {
     // Locate every replacement in the same original text. Rewriting an inner header
     // first can add or remove a quote that delimits a surrounding password.
     let mut edits: Vec<_> = credential_values(text).map(|span| (span, None)).collect();
+    edits.extend(sdp_keys(text).into_iter().map(|span| (span, None)));
     for header in AUTH.captures_iter(text) {
         let name = &header[2];
         let kind = match name.to_ascii_lowercase().as_str() {

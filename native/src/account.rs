@@ -56,6 +56,10 @@ pub struct AccountProfile {
     pub ice_server_kind: String,
     #[serde(default)]
     pub traversal_username: String,
+    /// SDES-SRTP policy for call audio: `off`, `optional` or `required`. It does not show
+    /// what a call negotiated; see `model::MediaSecurity`.
+    #[serde(default = "encryption_off")]
+    pub media_encryption: String,
     /// Derived from the credential store on every read; never persisted.
     #[serde(default)]
     pub has_password: bool,
@@ -64,6 +68,9 @@ pub struct AccountProfile {
     pub has_traversal_password: bool,
 }
 fn traversal_off() -> String {
+    "off".into()
+}
+fn encryption_off() -> String {
     "off".into()
 }
 fn default_ice_server_kind() -> String {
@@ -104,6 +111,7 @@ impl Default for AccountProfile {
             register_account: registration_enabled(),
             registration_expiry_seconds: default_expiry(),
             sip_outbound: false,
+            media_encryption: encryption_off(),
             media_traversal: traversal_off(),
             traversal_server: String::new(),
             traversal_transport: default_transport(),
@@ -515,6 +523,24 @@ pub fn uses_traversal_credentials(profile: &AccountProfile) -> bool {
     }
 }
 
+pub(crate) fn validate_encryption(profile: &AccountProfile) -> Result<(), String> {
+    if !["off", "optional", "required"].contains(&profile.media_encryption.as_str()) {
+        return Err("Choose audio encryption Off, Optional, or Required".into());
+    }
+    Ok(())
+}
+
+/// The engine's SRTP policy: 0 off, 1 optional, 2 required. An unknown value never
+/// weakens to a lower policy; `validate_encryption` refuses it earlier.
+#[cfg(feature = "embedded-engine")]
+pub(crate) fn media_security(policy: &str) -> i32 {
+    match policy {
+        "off" => 0,
+        "optional" => 1,
+        _ => 2,
+    }
+}
+
 pub(crate) fn validate_traversal(profile: &AccountProfile) -> Result<(), String> {
     let mode = profile.media_traversal.as_str();
     if !["off", "stun", "turn", "ice"].contains(&mode) {
@@ -687,6 +713,7 @@ pub(crate) fn validate(profile: &AccountProfile) -> Result<(), String> {
         }
     }
     validate_sip_outbound(profile)?;
+    validate_encryption(profile)?;
     validate_traversal(profile)
 }
 

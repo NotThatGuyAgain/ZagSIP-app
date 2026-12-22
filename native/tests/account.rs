@@ -797,6 +797,23 @@ fn existing_profiles_keep_media_traversal_off() {
 }
 
 #[test]
+fn media_encryption_defaults_to_off_and_keeps_a_valid_choice() {
+    assert_eq!(
+        profile(json!({"server":"example.test","username":"1200"})).media_encryption,
+        "off"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for policy in ["", "srtp", "Required", "dtls"] {
+        let error = save_with(dir.path(), json!({"mediaEncryption":policy})).unwrap_err();
+        assert!(error.contains("Off, Optional, or Required"), "{error}");
+    }
+    for policy in ["optional", "required", "off"] {
+        save_with(dir.path(), json!({"mediaEncryption":policy})).unwrap();
+        assert_eq!(account::load(dir.path()).media_encryption, policy);
+    }
+}
+
+#[test]
 fn media_traversal_modes_validate_their_required_fields() {
     let dir = tempfile::tempdir().unwrap();
     let turn = json!({"mediaTraversal":"turn","traversalServer":"turn.example.test:3478",
