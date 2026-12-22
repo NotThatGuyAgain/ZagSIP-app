@@ -16,13 +16,13 @@
     "test:release": "node --test tests/release-version.test.mjs",
     "mcp": "tsx mcp/index.ts",
     "test": "tsx --test tests/mcp.test.ts",
-    "test:native": "cargo test --manifest-path native/Cargo.toml --no-default-features --features test-fixture -j 2",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --locked --no-default-features --features test-fixture -j 2",
     "check:native": "cargo check --manifest-path native/Cargo.toml -j 1",
     "test:desktop": "cargo run --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture -j 1 -- --self-test artifacts/native-smoke --fixture-intents"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
