@@ -1,5 +1,5 @@
 use super::{
-    theme::Palette, AccountConfirm, FieldId, Page, ZagSipApp, DIALPAD_KEYS, DIRECTION_FILTERS,
+    theme::Palette, AccountConfirm, Export, FieldId, Page, ZagSipApp, DIALPAD_KEYS, DIRECTION_FILTERS,
 };
 use gpui::{
     canvas, div, prelude::*, px, rgb, rgb_to_hsla, rgba, size, Bounds, Context, Div, FontWeight,
@@ -9,6 +9,33 @@ use gpui::{
 use zagsip_core::{account::Header, desktop_view::Rows, runtime::Command};
 
 impl ZagSipApp {
+    fn pcap_button(
+        &self,
+        id: impl Into<SharedString>,
+        call_id: Option<String>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id.into())
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.surface_hover))
+            .text_xs()
+            .text_color(p.text_secondary)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation(); // A history row also has a redial action.
+                let export = call_id.clone().map_or(Export::SessionPcap, Export::CallPcap);
+                this.export_data(export, cx);
+            }))
+            .child("Export PCAP")
+    }
+
     fn text_field(
         &self,
         id: impl Into<SharedString>,
@@ -997,7 +1024,10 @@ impl ZagSipApp {
                                     this.submit(Command::Hangup { call_id: None }, cx);
                                 }))
                                 .child(if ringing_in { "Decline" } else { "Hang up" }),
-                        ),
+                        )
+                        .when_some(current.as_ref(), |el, call| {
+                            el.child(self.pcap_button("pcap-current", Some(call.id.clone()), p, cx))
+                        }),
                 )
             })
             .child(
@@ -1262,6 +1292,7 @@ impl ZagSipApp {
                         div()
                             .flex()
                             .gap(px(6.0))
+                            .child(self.pcap_button("pcap-session", None, p, cx))
                             .child(
                                 div()
                                     .id("btn-export-logs")
@@ -1276,7 +1307,7 @@ impl ZagSipApp {
                                     .text_xs()
                                     .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_data("logs", cx);
+                                        this.export_data(Export::LogsJson, cx);
                                     }))
                                     .child("Export JSON"),
                             )
@@ -1613,7 +1644,7 @@ impl ZagSipApp {
                             .text_xs()
                             .text_color(p.text)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_data("history", cx);
+                                this.export_data(Export::HistoryJson, cx);
                             }))
                             .child("Export JSON"),
                     ),
@@ -1677,9 +1708,18 @@ impl ZagSipApp {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
                                     .text_xs()
                                     .text_color(p.text_secondary)
-                                    .child(call.duration.clone()),
+                                    .child(call.duration.clone())
+                                    .child(self.pcap_button(
+                                        format!("pcap-history-{i}"),
+                                        Some(call.id.clone()),
+                                        p,
+                                        cx,
+                                    )),
                             )
                     })),
             )

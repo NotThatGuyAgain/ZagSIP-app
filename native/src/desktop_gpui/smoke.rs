@@ -38,6 +38,7 @@ enum Step {
     InspectorFilters,
     LogsSaved(Vec<String>),
     HistorySaved,
+    PcapSaved,
     Enabled,
     Disabled,
     Capture(usize),
@@ -332,7 +333,7 @@ impl Smoke {
                 app.active_field = None;
                 app.notice.clear();
                 app.export_when_ready(
-                    "logs",
+                    super::Export::LogsJson,
                     std::future::ready(Ok(Some(self.output.join("logs.json")))),
                 );
                 app.call_filter = "no-matching-call".into();
@@ -355,7 +356,7 @@ impl Smoke {
                 }
                 app.notice.clear();
                 app.export_when_ready(
-                    "history",
+                    super::Export::HistoryJson,
                     std::future::ready(Ok(Some(self.output.join("history.json")))),
                 );
                 self.step = Step::HistorySaved;
@@ -372,6 +373,19 @@ impl Smoke {
                         .eq(rows.calls.iter().map(|c| &c.id))
                 {
                     return Err("JSON export lost call history".into());
+                }
+                app.notice.clear();
+                app.export_when_ready(
+                    super::Export::CallPcap(calls[0].id.clone()),
+                    std::future::ready(Ok(Some(self.output.join("call.pcapng")))),
+                );
+                self.step = Step::PcapSaved;
+            }
+            Step::PcapSaved if app.notice.starts_with("Export saved") => {
+                let bytes =
+                    fs::read(self.output.join("call.pcapng")).map_err(|e| e.to_string())?;
+                if !bytes.starts_with(&[0x0a, 0x0d, 0x0d, 0x0a]) {
+                    return Err("Call export is not a pcapng file".into());
                 }
                 app.submit(Command::SetMcp { enabled: true }, cx);
                 self.step = Step::Enabled;

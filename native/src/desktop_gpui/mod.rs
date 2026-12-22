@@ -87,6 +87,24 @@ pub enum FieldId {
     HeaderValue(usize),
 }
 
+enum Export {
+    HistoryJson,
+    LogsJson,
+    SessionPcap,
+    CallPcap(String),
+}
+
+impl Export {
+    fn file_name(&self) -> &'static str {
+        match self {
+            Self::HistoryJson => "zagsip-history.json",
+            Self::LogsJson => "zagsip-logs.json",
+            Self::SessionPcap => "zagsip-session.pcapng",
+            Self::CallPcap(_) => "zagsip-call.pcapng",
+        }
+    }
+}
+
 const APPLIED_BANNER_TIME: Duration = Duration::from_secs(4);
 
 impl FieldId {
@@ -853,10 +871,10 @@ impl ZagSipApp {
         });
     }
 
-    pub fn export_data(&self, kind: &'static str, cx: &mut Context<Self>) {
+    fn export_data(&self, export: Export, cx: &mut Context<Self>) {
         // A synchronous modal dialog can re-enter GPUI while the view is borrowed.
-        let picker = cx.prompt_for_new_path(Path::new(""), Some(&format!("zagsip-{kind}.json")));
-        self.export_when_ready(kind, async move {
+        let picker = cx.prompt_for_new_path(Path::new(""), Some(export.file_name()));
+        self.export_when_ready(export, async move {
             picker
                 .await
                 .map_err(|e| e.to_string())?
@@ -866,13 +884,14 @@ impl ZagSipApp {
 
     fn export_when_ready(
         &self,
-        kind: &'static str,
+        export: Export,
         destination: impl std::future::Future<Output = Result<Option<PathBuf>, String>> + Send + 'static,
     ) {
-        let command = if kind == "history" {
-            Command::History
-        } else {
-            Command::Logs(self.current_filter().logs)
+        let pcap = matches!(export, Export::SessionPcap | Export::CallPcap(_));
+        let command = match export {
+            Export::HistoryJson => Command::History,
+            Export::LogsJson | Export::SessionPcap => Command::Logs(self.current_filter().logs),
+            Export::CallPcap(call_id) => Command::CallMessages { call_id },
         };
         let runtime = self.runtime.clone();
         let queue = self.queue.clone();
@@ -887,6 +906,14 @@ impl ZagSipApp {
                     .map_err(|e| e.to_string())?
                 {
                     Outcome::History(calls) => serde_json::to_vec_pretty(&calls),
+                    Outcome::Logs(logs) if pcap => {
+                        return tokio::task::spawn_blocking(move || {
+                            zagsip_core::pcapng::save(&path, &logs).map(|()| Some(path))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string());
+                    }
                     Outcome::Logs(logs) => serde_json::to_vec_pretty(&logs),
                     _ => return Err("Unexpected export result".to_owned()),
                 }

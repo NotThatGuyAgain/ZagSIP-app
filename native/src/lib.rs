@@ -17,6 +17,7 @@ pub mod diagnostics;
 #[cfg(feature = "embedded-engine")]
 mod embedded;
 pub mod model;
+pub mod pcapng;
 pub mod query;
 pub mod registration;
 pub mod runtime;

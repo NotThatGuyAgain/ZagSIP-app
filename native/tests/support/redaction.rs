@@ -68,6 +68,15 @@ pub async fn check_sinks(runtime: &Arc<Runtime>, path: &Path) {
     assert_safe(&serde_json::to_string(&snapshot).unwrap());
     let expected =
         format!(r#"{PUBLIC}, response="[REDACTED]", cnonce="[REDACTED]", x-ext=[REDACTED]"#);
+    for entries in [&saved, &snapshot.logs] {
+        let mut bytes = Vec::new();
+        zagsip_core::pcapng::write(&mut bytes, entries, []).unwrap();
+        assert_safe(&String::from_utf8_lossy(&bytes));
+        assert!(bytes
+            .windows(saved[0].raw.len())
+            .any(|w| w == saved[0].raw.as_bytes()));
+        assert!(!String::from_utf8_lossy(&bytes).contains(ID));
+    }
     for entries in [&saved, &snapshot.logs, &mcp, &disk] {
         assert_safe(&serde_json::to_string(entries).unwrap());
         let invite = entries
