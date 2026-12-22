@@ -1,7 +1,10 @@
 param(
     [string]$SourceDirectory = (Join-Path $PSScriptRoot '../engine/local/baresip/sources'),
     [string]$AssetDirectory = (Join-Path $PSScriptRoot '../engine/local/embedded-assets'),
-    [string]$OpenSSLRoot = $env:OPENSSL_ROOT_DIR
+    [string]$OpenSSLRoot = $env:OPENSSL_ROOT_DIR,
+    # Keep the CA bundle date and hash in sync with prepare-embedded-engine.sh.
+    [string]$CaBundleDate = '2026-12-03',
+    [string]$CaBundleSha256 = 'e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -41,7 +44,13 @@ Get-ChildItem -LiteralPath (Join-Path $sourceRoot 'baresip/share') -Filter '*.wa
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'baresip/LICENSE') -Destination (Join-Path $assetRoot 'BARESIP-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $sourceRoot 're/LICENSE') -Destination (Join-Path $assetRoot 'LIBRE-LICENSE.txt')
 Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $assetRoot 'OPENSSL-LICENSE.txt')
-Invoke-WebRequest -Uri 'https://curl.se/ca/cacert.pem' -OutFile (Join-Path $assetRoot 'ca-bundle.crt')
+$caDownload = Join-Path $assetRoot 'ca-bundle.download'
+Invoke-WebRequest -Uri "https://curl.se/ca/cacert-$CaBundleDate.pem" -OutFile $caDownload
+if ((Get-FileHash -LiteralPath $caDownload -Algorithm SHA256).Hash -ne $CaBundleSha256) {
+    Remove-Item -LiteralPath $caDownload -Force
+    throw 'CA bundle does not match its pinned SHA-256.'
+}
+Move-Item -LiteralPath $caDownload -Destination (Join-Path $assetRoot 'ca-bundle.crt') -Force
 $env:OPENSSL_ROOT_DIR = $OpenSSLRoot
 if ($env:GITHUB_ENV) {
     Add-Content -LiteralPath $env:GITHUB_ENV -Value "OPENSSL_ROOT_DIR=$OpenSSLRoot" -Encoding utf8

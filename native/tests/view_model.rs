@@ -473,3 +473,45 @@ fn log_and_call_timestamps_include_milliseconds_and_show_dates_when_not_from_tod
     assert_eq!(rows.calls[2].full_time, "2025-12-31 23:59:59");
     assert_eq!(rows.calls[2].detail, "2025-12-31 23:59:59  |  outgoing  |  ended");
 }
+
+#[test]
+fn calls_show_signaling_transport_and_negotiated_audio_separately() {
+    let id = "secure-call";
+    let mut snapshot = Snapshot::default();
+    let row = |snapshot: &Snapshot| view_model(snapshot, &Filter::default()).calls[0].security.clone();
+    let event = |kind: &str| json!({"type":kind,"id":id,"direction":"outgoing","peeruri":"sip:p@h"});
+
+    // Records saved before this field existed show nothing.
+    let old = attention_snapshot(1, &[("old", "outgoing", "ended")]);
+    assert_eq!(row(&old), "");
+
+    snapshot.apply_event(&event("CALL_OUTGOING"));
+    snapshot.calls[0].signaling_transport = Some("UDP".into());
+    assert_eq!(row(&snapshot), "Signaling: UDP");
+    let mut plain = snapshot.clone();
+    plain.apply_event(&event("CALL_ESTABLISHED"));
+    assert_eq!(row(&plain), "Signaling: UDP  |  Audio: not encrypted");
+
+    // A required key that was never negotiated is not reported as plain audio.
+    let mut required = snapshot.clone();
+    let mut established = event("CALL_ESTABLISHED");
+    established["srtpRequired"] = json!(true);
+    required.apply_event(&established);
+    assert_eq!(
+        row(&required),
+        "Signaling: UDP  |  Audio: encryption not negotiated"
+    );
+
+    // The key can be negotiated before or after the call is established.
+    let mut key = event("CALL_MENC");
+    key["param"] = json!("AES_CM_128_HMAC_SHA1_80");
+    snapshot.apply_event(&key);
+    snapshot.apply_event(&event("CALL_ESTABLISHED"));
+    plain.apply_event(&key);
+    for snapshot in [&snapshot, &plain] {
+        assert_eq!(
+            row(snapshot),
+            "Signaling: UDP  |  Audio: SRTP (AES_CM_128_HMAC_SHA1_80)"
+        );
+    }
+}

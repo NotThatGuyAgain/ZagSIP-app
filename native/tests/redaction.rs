@@ -119,7 +119,8 @@ fn generated_credentials_never_reach_a_log() {
             r#"username="alice{case}", realm="example", nonce="n{case}", uri="sip:u@h", qop=auth, algorithm=MD5"#
         );
         let mut visible = None;
-        let fragment = match case % 28 {
+        let crypto = format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:[REDACTED]|2^20|{case}:4");
+        let fragment = match case % 32 {
             0 => format!("{previous}x{separator}{key}{value}"),
             1 => format!("{key}\"first{newline}{header}: Digest {previous}x{newline}{secret}\""),
             2 => format!("{key}\"first{newline}Call-ID: {secret}{newline}last\""),
@@ -154,6 +155,13 @@ fn generated_credentials_never_reach_a_log() {
             24 => format!("{auth}: {scheme}{newline}{secret}"),
             25 => format!("{key}\"first{newline}UDP 127.0.0.1:1 -> 127.0.0.1:2{newline}{secret}\""),
             26 => format!("{auth}: Digest {param}={control}{value}"),
+            27 => {
+                visible = Some(crypto.as_str());
+                crypto.replace("[REDACTED]", &secret)
+            }
+            28 => format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80{fold}inline:{secret}"),
+            29 => format!("{header}: Digest realm=\"a=crypto:1 X inline:{secret}\", nonce=n"),
+            30 => format!("{key}\"first{newline}a=crypto:1 X inline:x{newline}{secret}\""),
             _ => {
                 visible = Some(public.as_str());
                 format!(r#"{auth}: Digest {public},{fold}{param}="{secret}""#)
@@ -161,4 +169,37 @@ fn generated_credentials_never_reach_a_log() {
         };
         check_case(&start, &fragment, &secret, visible);
     }
+}
+
+#[test]
+fn sdp_keys_are_hidden_and_the_rest_of_the_offer_stays_readable() {
+    let sdp = "m=audio 4000 RTP/SAVP 0\r\n\
+        a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:KEYone+/123==|2^20|1:4 UNENCRYPTED_SRTCP\r\n\
+        A=Crypto:2 AEAD_AES_256_GCM inline:KEYtwo|1:4;inline:KEYthree|2:4\r\n\
+        a=rtpmap:0 PCMU/8000\r\n";
+    let expected = "m=audio 4000 RTP/SAVP 0\r\n\
+        a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:[REDACTED]|2^20|1:4 UNENCRYPTED_SRTCP\r\n\
+        A=Crypto:2 AEAD_AES_256_GCM inline:[REDACTED]|1:4;inline:[REDACTED]|2:4\r\n\
+        a=rtpmap:0 PCMU/8000\r\n";
+    assert_eq!(redact(sdp), expected);
+    // Anything but the known grammar hides the whole value.
+    for value in [
+        "1 AES_CM_128_HMAC_SHA1_80 inline:KEY FEC_KEY=inline:KEY",
+        "1 AES_CM_128_HMAC_SHA1_80 inline:KEY extension=KEY",
+        "1 AES_CM_128_HMAC_SHA1_80 inline: KEY",
+        "1 AES_CM_128_HMAC_SHA1_80 other:KEY",
+        "1 AES_CM_128_HMAC_SHA1_80\r\n inline:KEY",
+        "KEY",
+    ] {
+        let text = redact(&format!("s=-\r\na=crypto:{value}\r\na=sendrecv\r\n"));
+        assert_eq!(text, "s=-\r\na=crypto:[REDACTED]\r\na=sendrecv\r\n");
+    }
+    assert_eq!(
+        redact("k=clear:KEY\r\na=key-mgmt:mikey KEY\r\na=sendrecv\r\n"),
+        "k=[REDACTED]\r\na=key-mgmt:[REDACTED]\r\na=sendrecv\r\n"
+    );
+    assert!(!redact(r"offer: s=-\r\nk=clear:KEY\r\n").contains("KEY"));
+    // A Call-ID is opaque, even when it resembles a key.
+    let id = "inline:keep-me@loopback";
+    assert_eq!(redact(&format!("Call-ID: {id}\r\n")), format!("Call-ID: {id}\r\n"));
 }

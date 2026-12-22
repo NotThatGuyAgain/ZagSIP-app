@@ -12,15 +12,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native -> target
       - name: Install GPUI build dependencies
@@ -31,4 +32,4 @@ jobs:
       - run: npm test
       - run: npm run test:native
       - name: Lint and type-check the core, GPUI desktop and tests
-        run: cargo clippy --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture --all-targets -j 2 -- -D warnings
+        run: cargo clippy --manifest-path native/Cargo.toml --locked --no-default-features --features desktop,test-fixture --all-targets -j 2 -- -D warnings

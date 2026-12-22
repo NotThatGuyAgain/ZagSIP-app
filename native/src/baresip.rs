@@ -204,6 +204,7 @@ impl Session {
         }
         crate::account::validate_expiry(account.profile.registration_expiry_seconds)
             .map_err(EngineError::Account)?;
+        crate::account::validate_encryption(&account.profile).map_err(EngineError::Account)?;
         crate::account::validate_traversal(&account.profile).map_err(EngineError::Account)?;
         let password =
             crate::account::secret(&self.directory, account).map_err(EngineError::Account)?;

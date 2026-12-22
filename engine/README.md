@@ -17,13 +17,15 @@ Source acquisition is explicit; ordinary Cargo builds are offline. Both source r
 - libre: `65555dad439de9d6a81b3ee6092b9c096585249b`
 - baresip: `9cfab81550acc4bd38d6580d79b45cc6eea65cd6`
 
+The preparation scripts also download a dated CA bundle from curl.se and reject it unless its SHA-256 matches the pinned value.
+
 Sources live in ignored `engine/local/baresip/sources`, or set `ZAGSIP_ENGINE_SOURCES` to a shared source directory containing `re` and `baresip`. Windows preparation respects `OPENSSL_ROOT_DIR` or detects `OpenSSL-Win64` and `OpenSSL` under Program Files, validates the development files, and exports the selected root to the current shell and subsequent GitHub Actions steps. Direct Cargo builds default to `C:/Program Files/OpenSSL-Win64` unless `OPENSSL_ROOT_DIR` is set; `OPENSSL_STATIC_LIB_DIR` defaults to its `lib/VC/x64/MD` directory. CMake builds only library targets with Release `/MD`, compatible with the Rust MSVC runtime. Cargo/CMake reuse their build outputs; `CARGO_TARGET_DIR` can point to an existing cache.
 
 The linked module set is `auconv;auresamp;g711;netroam;stun;turn;ice;wasapi;aufile;ausine;echo;srtp` on Windows. The engine loads required modules explicitly and fails startup on a missing module. `account`, `menu`, `ctrl_tcp`, `debug_cmd` and `uuid` are excluded. No bindgen/libclang is needed: C owns upstream layouts, enums and variadic APIs behind a small fixed-arity shim.
 
 The package contains `zagsip.exe`, three license notices, CA trust, ring sounds and app-local Microsoft C++ runtime DLLs from the Visual Studio redistributable directory. It contains no baresip executable or OpenSSL DLLs. The package script requires an empty destination and rejects unexpected engine executables/DLLs. See [release packaging](../docs/releases.md) for the Windows installer, portable ZIP and macOS disk images. The Windows CI workflow separately checks fixtures, native screens, embedded lifecycle, and the shipping build/package.
 
-macOS/Linux build branches select coreaudio and pulse/alsa respectively. The release workflow builds macOS on native Apple Silicon and Intel runners with static Homebrew OpenSSL, but those packages need platform and hardware validation before distribution. Linux packaging is not configured. Only Windows Credential Manager persistence is implemented; other platforms need password re-entry after process exit.
+macOS/Linux build branches select coreaudio and pulse/alsa respectively. The release workflow builds macOS on native Apple Silicon and Intel runners with a pinned static OpenSSL built by `scripts/build-openssl.sh`, but those packages need platform and hardware validation before distribution. Linux packaging is not configured. Only Windows Credential Manager persistence is implemented; other platforms need password re-entry after process exit.
 
 ## Verification
 

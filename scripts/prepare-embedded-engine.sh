@@ -18,6 +18,15 @@ cp "$sources/baresip/share/"*.wav "$assets/audio/"
 cp "$sources/baresip/LICENSE" "$assets/BARESIP-LICENSE.txt"
 cp "$sources/re/LICENSE" "$assets/LIBRE-LICENSE.txt"
 cp "$OPENSSL_ROOT_DIR/LICENSE.txt" "$assets/OPENSSL-LICENSE.txt"
-curl --fail --location --retry 3 https://curl.se/ca/cacert.pem -o "$assets/ca-bundle.crt"
+# Keep the CA bundle date and hash in sync with prepare-embedded-engine.ps1.
+ca_date=2026-12-03
+ca_sha=e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+curl --fail --location --retry 3 "https://curl.se/ca/cacert-$ca_date.pem" -o "$assets/ca-bundle.download"
+if ! echo "$ca_sha  $assets/ca-bundle.download" | shasum -a 256 --check; then
+    rm -f "$assets/ca-bundle.download"
+    echo 'CA bundle does not match its pinned SHA-256.' >&2
+    exit 1
+fi
+mv "$assets/ca-bundle.download" "$assets/ca-bundle.crt"
 echo "Sources: $sources"
 echo "Assets: $assets"
