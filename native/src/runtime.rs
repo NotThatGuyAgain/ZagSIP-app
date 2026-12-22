@@ -452,7 +452,7 @@ impl Runtime {
                         AccountSaveDisposition::Saved
                     }
                 };
-                return Ok(Outcome::AccountSaved { settings, applied });
+                Ok(Outcome::AccountSaved { settings, applied })
             }
             Command::Retry => {
                 if self.snapshot().engine == "offline" {
@@ -674,7 +674,7 @@ impl Runtime {
             ));
         }
         self.record(system_log("Native engine connected", "info"));
-        return Ok(Outcome::Connected(self.snapshot()));
+        Ok(Outcome::Connected(self.snapshot()))
     }
     // The caller holds operations across selection, acknowledgment and state update.
     async fn call_action(

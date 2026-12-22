@@ -1495,7 +1495,7 @@ async fn status_exposes_typed_registration_to_mcp_callers() {
     assert_eq!(status.registration, FIXTURE_REGISTERED);
     assert_eq!(status.registration.label(), "Registered");
     assert_eq!(status.registration.reason(), "");
-    assert_eq!(status.account_apply.is_pending(), false);
+    assert!(!status.account_apply.is_pending());
     runtime.shutdown().await;
 }
 
@@ -1674,7 +1674,7 @@ async fn saving_an_account_applies_the_new_identity_without_restarting_the_engin
     let result = runtime
         .execute(
             Command::SaveAccount {
-                input: input,
+                input,
                 engine_settings: None,
                 connect: false,
             },
@@ -1964,15 +1964,14 @@ async fn reopening_restores_the_saved_account_and_connects_once_by_default() {
             .unwrap(),
     );
     assert_eq!(profile.server, "example.test");
-    assert_eq!(profile.has_password, true);
-    assert_eq!(
+    assert!(profile.has_password);
+    assert!(
         auto_connect(
             runtime
                 .execute(Command::Preferences, Caller::Desktop)
                 .await
                 .unwrap()
-        ),
-        true
+        )
     );
     runtime.startup().await.unwrap().unwrap();
     assert_eq!(runtime.snapshot().engine, "connected");
@@ -2006,14 +2005,13 @@ async fn disabled_automatic_connection_persists_and_waits_for_the_user() {
         .unwrap();
     runtime.shutdown().await;
     let runtime = test_runtime(folder.path().into(), |_| {}).await.unwrap();
-    assert_eq!(
-        auto_connect(
+    assert!(
+        !auto_connect(
             runtime
                 .execute(Command::Preferences, Caller::Desktop)
                 .await
                 .unwrap()
-        ),
-        false
+        )
     );
     assert!(runtime.startup().await.is_none());
     assert_eq!(runtime.snapshot().engine, "offline");
