@@ -564,7 +564,7 @@ async fn assistants_list_switch_and_dial_saved_accounts_by_id_over_the_bridge() 
         &json!({
             "id": second, "label": "Lab", "identity": "sip:lab@lab.example.test",
             "displayName": "", "transport": "tcp", "registerAccount": false, "hasCredential": true,
-            "mediaTraversal": "turn", "hasTraversalCredential": true,
+            "mediaTraversal": "turn", "mediaEncryption": "off", "hasTraversalCredential": true,
             "selected": false, "active": false, "pending": false
         })
     );

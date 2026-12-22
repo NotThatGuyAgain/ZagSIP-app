@@ -137,6 +137,9 @@ pub struct AccountSummary {
     /// Media traversal mode: off, stun, turn or ice. Servers, usernames and passwords are
     /// never included.
     pub media_traversal: String,
+    /// SRTP policy for call audio: off, optional or required. A call's `mediaSecurity` shows
+    /// what it negotiated.
+    pub media_encryption: String,
     /// Whether a TURN password is saved; only meaningful when the account relays via TURN.
     pub has_traversal_credential: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
