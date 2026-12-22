@@ -93,6 +93,16 @@ pub struct SipLog {
     pub account: Option<AccountRef>,
 }
 
+/// What the engine negotiated for a call's audio, never what the account asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum MediaSecurity {
+    /// Plain RTP.
+    Unencrypted,
+    /// SRTP with a key exchanged in the SDP (SDES).
+    Srtp { suite: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Call {
@@ -108,6 +118,14 @@ pub struct Call {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub muted: bool,
+    /// Transport of the call's latest SIP message, such as `TLS`. It covers only the hop to
+    /// the server or proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling_transport: Option<String>,
+    /// Absent until the call is established or its key is negotiated. It stays absent when
+    /// the account requires SRTP and no key was negotiated: the engine then sends no audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_security: Option<MediaSecurity>,
     /// The account the call was placed or received on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountRef>,
@@ -186,6 +204,18 @@ impl Snapshot {
             self.account = crate::diagnostics::redact(aor);
         }
         self.registration.apply_event(event);
+        if kind == "CALL_MENC" {
+            // Sent only when the engine encrypts the audio stream.
+            let suite = event["param"].as_str().unwrap_or("").to_owned();
+            if let Some(call) = self
+                .calls
+                .iter_mut()
+                .find(|c| event["id"] == c.id.as_str() && c.ended_at.is_none())
+            {
+                call.media_security = Some(MediaSecurity::Srtp { suite });
+            }
+            return;
+        }
         let state = match kind {
             "CALL_INCOMING" => "ringing",
             "CALL_OUTGOING" => "dialing",
@@ -217,6 +247,13 @@ impl Snapshot {
                         ended_at: None,
                         reason: None,
                         muted: false,
+                        signaling_transport: self
+                            .logs
+                            .iter()
+                            .rev()
+                            .find(|log| log.call_id.as_deref() == Some(id))
+                            .and_then(|log| log.transport.clone()),
+                        media_security: None,
                         account: None,
                     },
                 );
@@ -231,6 +268,12 @@ impl Snapshot {
         call.state = state.into();
         if state == "active" && call.answered_at.is_none() {
             call.answered_at = Some(timestamp.clone());
+            // The engine reports a negotiated key before it establishes the call, or later
+            // when media traversal is still running.
+            if event["srtpRequired"] != true {
+                call.media_security
+                    .get_or_insert(MediaSecurity::Unencrypted);
+            }
         }
         if state == "ended" {
             call.ended_at = Some(timestamp);

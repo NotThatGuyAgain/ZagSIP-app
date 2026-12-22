@@ -1,7 +1,7 @@
 //! Pure desktop projection. Time and timezone are supplied by the caller.
 use crate::{
     account::Accounts,
-    model::{Call, SipLog, Snapshot},
+    model::{Call, MediaSecurity, SipLog, Snapshot},
     query,
     registration::AccountApply,
 };
@@ -115,6 +115,8 @@ pub struct CallRow {
     pub duration: String,
     pub incoming: bool,
     pub muted: bool,
+    /// Observed signaling transport and negotiated audio encryption; empty when unknown.
+    pub security: String,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +179,23 @@ fn duration(call: &Call, filter: &Filter) -> String {
     let seconds = (end - start).num_seconds().max(0);
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
+fn security(call: &Call) -> String {
+    let signaling = call
+        .signaling_transport
+        .as_ref()
+        .map(|transport| format!("Signaling: {transport}"));
+    let audio = match &call.media_security {
+        Some(MediaSecurity::Srtp { suite }) => Some(format!("Audio: SRTP ({suite})")),
+        Some(MediaSecurity::Unencrypted) => Some("Audio: not encrypted".into()),
+        None if call.answered_at.is_some() => Some("Audio: encryption not negotiated".into()),
+        None => None,
+    };
+    [signaling, audio]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  |  ")
+}
 fn call_row(call: &Call, filter: &Filter) -> CallRow {
     CallRow {
         id: call.id.clone(),
@@ -210,6 +229,7 @@ fn call_row(call: &Call, filter: &Filter) -> CallRow {
         ),
         incoming: call.direction == "incoming",
         muted: call.muted,
+        security: security(call),
     }
 }
 

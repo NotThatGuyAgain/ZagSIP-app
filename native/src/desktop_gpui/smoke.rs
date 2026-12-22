@@ -145,6 +145,7 @@ impl Smoke {
                 app.form.username = "smoke".into();
                 app.form.display_name = "Native test".into();
                 app.form.password = "smoke-only-password".into();
+                app.form.media_encryption = "optional".into();
                 app.form.media_traversal = "turn".into();
                 app.form.traversal_server = "127.0.0.1:3478".into();
                 app.form.traversal_username = "relay".into();
@@ -184,6 +185,9 @@ impl Smoke {
                     || app.form.media_traversal != "turn"
                 {
                     return Err("Saved TURN settings did not clear the password field".into());
+                }
+                if app.form.media_encryption != "optional" {
+                    return Err("Saved account lost its audio encryption setting".into());
                 }
                 self.actions
                     .as_ref()

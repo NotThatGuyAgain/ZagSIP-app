@@ -16,6 +16,10 @@ server when no other domain is entered.
 The host that receives a SIP account's REGISTER and INVITE requests. An outbound
 proxy, when set, receives them instead.
 
+**Audio encryption policy**:
+Whether a SIP account offers or requires SRTP for call audio. It is a request.
+What a call negotiated is shown on the call.
+
 **Registration**:
 The SIP registrar's acceptance of the client's registration for a SIP account.
 A saved account alone does not establish registration.

@@ -839,6 +839,10 @@ impl ZagSipApp {
                 let established = state == "active" || state == "held";
                 let is_held = state == "held";
                 let is_muted = current.as_ref().is_some_and(|c| c.muted);
+                let security = current
+                    .as_ref()
+                    .map(|c| c.security.clone())
+                    .unwrap_or_default();
                 let state_text = if ringing_in {
                     "Incoming call"
                 } else if is_held {
@@ -913,6 +917,9 @@ impl ZagSipApp {
                                         .child(state_text),
                                 ),
                         )
+                        .when(!security.is_empty(), |el| {
+                            el.child(div().text_xs().text_color(p.text_secondary).child(security))
+                        })
                         .when(is_muted, |el| {
                             el.child(
                                 div()
@@ -1704,7 +1711,15 @@ impl ZagSipApp {
                                             .text_xs()
                                             .text_color(p.text_muted)
                                             .child(call.detail.clone()),
-                                    ),
+                                    )
+                                    .when(!call.security.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child(call.security.clone()),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2147,6 +2162,7 @@ impl ZagSipApp {
                                             )),
                                     ),
                             )
+                            .child(self.media_encryption_section(p, cx))
                             .child(self.media_traversal_section(p, cx))
                             .child(self.labeled_row(
                                 "User-Agent",
@@ -2628,6 +2644,51 @@ impl ZagSipApp {
     }
 
     /// Media traversal mode with only the fields the chosen mode uses.
+    fn media_encryption_section(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let policy = self.form.media_encryption.clone();
+        let help = match policy.as_str() {
+            "optional" => "Offers SRTP. If the other side does not accept it, the call continues with unencrypted audio.",
+            "required" => "Allows SRTP audio only. A call without it is rejected or ended.",
+            _ => "Call audio is sent unencrypted.",
+        };
+        let exposed = policy != "off" && self.form.transport != "tls";
+        let chips: Vec<_> = [
+            ("off", "Off"),
+            ("optional", "Optional SRTP"),
+            ("required", "Required SRTP"),
+        ]
+        .into_iter()
+        .map(|(value, label)| {
+            self.choice_chip(
+                format!("srtp-{value}"),
+                label,
+                policy == value,
+                p,
+                cx,
+                move |this| this.form.media_encryption = value.into(),
+            )
+        })
+        .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child("Audio encryption"),
+            )
+            .child(div().flex().gap(px(4.0)).children(chips))
+            .child(div().text_xs().text_color(p.text_muted).child(help))
+            .when(exposed, |el| {
+                el.child(div().text_xs().text_color(p.warn).child(
+                    "The SRTP key travels in the SIP messages. Choose TLS transport, or anyone who can read them can decrypt the audio.",
+                ))
+            })
+    }
+
     fn media_traversal_section(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.form.media_traversal.clone();
         let ice_turn = self.form.ice_server_kind == "turn";

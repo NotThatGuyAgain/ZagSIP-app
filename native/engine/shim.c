@@ -38,6 +38,10 @@ static struct config pristine;
 static struct mqueue *queue;
 static struct tmr stop_timer;
 static struct tmr admission_timer;
+/* SRTP is required for the current account; see zs_media_security. */
+static bool require_srtp;
+static struct tmr secure_timer;
+#define SRTP_REQUIRED "Secure audio was not negotiated; this account requires SRTP"
 #ifdef ZAGSIP_TEST_FIXTURE
 static struct tmr fault_timer;
 static uint64_t fault_after_ms;
@@ -62,15 +66,57 @@ static void poll_shutdown(void *arg) {
     if (host_stopping(host)) zs_stop();
     else tmr_start(&admission_timer,50,poll_shutdown,NULL);
 }
+/* The pinned srtp module accepts an SDP answer without a usable key and would then send
+   plain RTP. `wait_secure` stops that; this ends the call instead of leaving it silent.
+   One timer checks every call, because a handler may not free its own call. */
+static void check_secure(void *arg) {
+    struct le *le;
+    uint32_t next=0;
+    (void)arg;
+    if (!current || !require_srtp) return;
+    le=list_head(ua_calls(current));
+    while (le) {
+        struct call *call=le->data;
+        struct stream *audio=audio_strm(call_audio(call));
+        le=le->next;
+        if (call_state(call)!=CALL_STATE_ESTABLISHED) continue;
+        if (stream_is_secure(audio) && sdp_media_has_media(stream_sdpmedia(audio))) continue;
+        /* ICE can still be connecting after the call is established. */
+        if (!str_cmp(account_medianat(ua_account(current)),"ice") && call_duration(call)<10) { next=500; continue; }
+        ua_hangup(current,call,488,SRTP_REQUIRED);
+    }
+    if (next) tmr_start(&secure_timer,next,check_secure,NULL);
+}
 static void event_cb(enum bevent_ev ev, struct bevent *e, void *arg) {
     struct ua *ua = bevent_get_ua(e);
     struct call *call = bevent_get_call(e);
     struct zs_event out = {0};
+    char reason[256];
     (void)arg;
     if (!current || ua != current) return; /* Reject events from retired account generations. */
     out.kind=1; out.name=bevent_str(ev); out.text=bevent_get_text(e);
     out.aor=account_aor(ua_account(ua));
+    if (ev == BEVENT_CALL_MENC) {
+        /* "<event>,audio,<suite>". Report only a stream the engine really encrypts. */
+        const char *suite=out.text ? strrchr(out.text,',') : NULL;
+        if (!call || !suite || !stream_is_secure(audio_strm(call_audio(call)))) return;
+        out.text=suite+1;
+    }
+    if (require_srtp && (ev == BEVENT_CALL_ESTABLISHED || ev == BEVENT_CALL_REMOTE_SDP))
+        tmr_start(&secure_timer,1,check_secure,NULL);
     if (call) { out.id=call_id(call); out.peer=call_peeruri(call); out.outgoing=call_is_outgoing(call); }
+    if (ev == BEVENT_CALL_CLOSED && require_srtp && call) {
+        if (!out.outgoing && !str_isset(out.id)) {
+            /* Refused before the engine gave it a Call-ID, so it never shows as a call. */
+            struct zs_event note={0};
+            note.kind=3; note.name="warn";
+            note.text="Rejected an incoming call: this account requires SRTP, and the caller offered no usable SRTP audio.";
+            if (host_event) host_event(&note,host);
+        } else if (out.outgoing && out.text && !strncmp(out.text,"488",3)) {
+            (void)re_snprintf(reason,sizeof(reason),"%s (this account requires SRTP; the other side may not support it)",out.text);
+            out.text=reason;
+        }
+    }
     if (ev == BEVENT_CALL_INCOMING) {
         (void)play_file(&tone, baresip_player(), "ring.wav", -1, NULL, NULL);
     }
@@ -118,6 +164,7 @@ static struct log logger = {{0},log_cb};
 static void queue_cb(int id, void *data, void *arg) { (void)id; (void)arg; host_command(data,host); }
 void zs_disconnect(void) {
     struct ua *old=current; current=NULL; tone=mem_deref(tone);
+    require_srtp=false; tmr_cancel(&secure_timer);
     /* ua_destroy/sipreg's destructor own unregistering. Sending another
        unregister while REGISTER is pending creates two replies to retired state. */
     if (old) {
@@ -166,6 +213,10 @@ int zs_init(const char *config, const char *software, const char *modules, event
     p=strtok(copy,";");
     while(p) { err=module_load(".",p); if(err) goto fail; p=strtok(NULL,";"); }
     copy=mem_deref(copy);
+    /* The module's own object, exposed as const. Without this a stream that requires SRTP
+       starts sending before a key is in place. */
+    { struct menc *required=(struct menc *)menc_find(baresip_mencl(),"srtp-mand");
+      if (required) required->wait_secure=true; }
     err=bevent_register(event_cb,NULL); if(err) goto fail; ready_event=true;
     sip_set_trace_handler(uag_sip(),trace_cb);
     err=mqueue_alloc(&queue,queue_cb,NULL); if(err) goto fail;
@@ -217,6 +268,16 @@ int zs_media_nat(const char *mnat, const char *server, const char *user, const c
     err=account_set_stun_user(acc,*user ? user : NULL); if(err) return err;
     return account_set_stun_pass(acc,*pass ? pass : NULL);
 }
+/* SDES-SRTP policy for the current account: 0 off, 1 optional (offers a key but accepts
+   plain RTP), 2 required (RTP/SAVP only, and calls without a negotiated key are ended). */
+int zs_media_security(int policy) {
+    int err;
+    if (!current) return ENOENT;
+    err=account_set_mediaenc(ua_account(current),policy==2 ? "srtp-mand" : policy==1 ? "srtp" : NULL);
+    require_srtp=!err && policy==2;
+    return err;
+}
+int zs_media_required(void) { return require_srtp; }
 int zs_header(const char *name, const char *value) {
     struct pl n={name,strlen(name)}, v={value,strlen(value)};
     return current ? ua_add_custom_hdr(current,&n,&v) : ENOENT;

@@ -55,6 +55,20 @@ On first launch, the single `account-profile.json` profile and its saved passwor
 
 This version registers one account at a time; other saved accounts cannot receive calls. It starts one outbound conversation at a time. Incoming calls can still arrive during a conversation; the dialer prioritizes the incoming ringing call. Multiple-line management, transfers, contacts, tray behavior, device selection in the UI, recording, and AI voice streaming are future work. Audio currently uses the platform default device. Call history and redacted SIP messages are saved together in the application profile and restored on restart.
 
+### Audio encryption
+
+Choose **Audio encryption** in the account editor. New and existing accounts start with **Off**.
+
+| Policy | What ZagSIP offers | If the other side does not accept SRTP |
+| --- | --- | --- |
+| **Off** | Plain RTP | Audio is not encrypted |
+| **Optional SRTP** | Plain RTP profile with an SRTP key | The call continues with **unencrypted audio** |
+| **Required SRTP** | SRTP only | The call is rejected or ended, and no audio is sent |
+
+The policy is what you ask for, not proof of encryption. Each call shows the result separately: the signaling transport (for example `Signaling: TLS`) and the negotiated audio (`Audio: SRTP (AES_CM_128_HMAC_SHA1_80)` or `Audio: not encrypted`).
+
+The SRTP key travels inside the SIP messages (SDES). Use it with **TLS** transport, or anyone who can read the signaling can decrypt the audio. ZagSIP always verifies the TLS server certificate. TLS and SDES protect each hop: your SIP server sees the key, and the other party's leg may not be encrypted. DTLS-SRTP is not supported.
+
 ### Media traversal
 
 Choose **Media traversal** in the account editor to control how the other party reaches your RTP audio. The outbound proxy routes SIP requests. SIP keep-alive traffic maintains the signaling path. Neither setting discovers or relays media addresses.
@@ -92,7 +106,7 @@ The workspace inspector supports inbound/outbound filtering, full-text search, a
 
 ZagSIP redacts each SIP log once before it enters the engine queue, application state, disk, MCP responses or exports. To help debug 401/407 loops, `WWW-Authenticate` and `Proxy-Authenticate` challenges keep their public parameters. Digest `Authorization` and `Proxy-Authorization` keep username, realm, nonce, URI, algorithm, qop, nc and opaque. `Authentication-Info` keeps nextnonce, qop and nc. ZagSIP hides Digest `response`, `cnonce`, `rspauth`, `auts` and other credential parameters, plus the whole credential for schemes such as Bearer and Basic. It reads folded authentication headers as one value and hides the entire value if the parameter list is malformed or repeats a parameter.
 
-The same redaction covers SIP and traversal URI passwords, ICE session passwords, and password assignments including STUN, TURN and JSON keys. A password in an otherwise public authentication parameter hides that whole parameter value, even when quoted escapes disguise it. Adjacent assignments keep separate boundaries. A quoted password can span lines, including text that looks like another header. ZagSIP checks the original boundaries before replacing any text, so a header inside a password cannot supply a Call-ID or method. When credential boundaries cross and the end of a value is ambiguous, ZagSIP hides the whole message.
+The same redaction covers SRTP keys in SDP. A well-formed `a=crypto` line keeps its tag, cipher suite, lifetime and MKI; otherwise the whole value is hidden, as are `k=` and `a=key-mgmt` values. It also covers SIP and traversal URI passwords, ICE session passwords, and password assignments including STUN, TURN and JSON keys. A password in an otherwise public authentication parameter hides that whole parameter value, even when quoted escapes disguise it. Adjacent assignments keep separate boundaries. A quoted password can span lines, including text that looks like another header. ZagSIP checks the original boundaries before replacing any text, so a header inside a password cannot supply a Call-ID or method. When credential boundaries cross and the end of a value is ambiguous, ZagSIP hides the whole message.
 
 ZagSIP removes terminal colors (SGR, `ESC [` followed by digits and semicolons and then `m`) in one pass. If an escape or C1 control remains anywhere, even at the edge of a SIP start line, the whole message becomes `[REDACTED]`. A hidden message keeps its direction, transport, sockets and capture time. Its raw text and summary are hidden, and ZagSIP keeps no Call-ID or method from it. Phone numbers, IP addresses, SDP, and bodies remain in diagnostics.
 
@@ -126,7 +140,7 @@ The desktop generates configuration only when it can find both `mcp/index.ts` an
 
 Assistants address saved accounts by their stable ID, never by label. A typical flow:
 
-1. `list_sip_accounts` returns each account's `id`, local `label`, SIP `identity`, `hasCredential`, `mediaTraversal`, `hasTraversalCredential`, and `selected`/`active`/`pending` flags. It omits passwords, traversal servers and usernames, and custom header values.
+1. `list_sip_accounts` returns each account's `id`, local `label`, SIP `identity`, `hasCredential`, `mediaTraversal`, `mediaEncryption`, `hasTraversalCredential`, and `selected`/`active`/`pending` flags. It omits passwords, traversal servers and usernames, and custom header values.
 2. `switch_sip_account { "accountId": "…", "mode": "ifIdle" }` switches like the desktop selector. `ifIdle` (the default) refuses during a call or pending dial; `afterCallsEnd` queues the switch until every call ends, and the queued account shows as `pendingAccountId` until it is applied, replaced, or canceled. While offline the account is only selected unless `"connect": true` is passed. Switching to the active account cancels a queued switch. Repeating a request for the same account is safe.
 3. `get_status` reports `selectedAccountId`, `activeAccountId` and `pendingAccountId`, a typed `accountSwitch` (`idle`, `queued`, `switching`, or `failed` with the target `accountId` and `error`), and `accountApply` (did the account apply?) and `registrationState` (did the registrar accept it?) as separate outcomes. A switch result is only an acknowledgment, so check status before dialing.
 4. `make_call { "target": "204", "accountId": "…" }` dials only if that account is active; otherwise it fails without switching or dialing on another line.

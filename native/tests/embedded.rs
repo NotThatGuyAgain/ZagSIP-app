@@ -12,6 +12,8 @@ use loopback::{embedded, header, response, wait};
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[path = "support/srtp.rs"]
+mod srtp;
 #[path = "support/traversal.rs"]
 mod traversal;
 
@@ -983,4 +985,239 @@ async fn digest_challenge_stays_visible_and_credentials_are_redacted_in_the_trac
     }
     runtime.shutdown().await;
     account::forget_password(folder.path());
+}
+
+/// A connected account with an SRTP policy, using synthetic audio and no registration.
+async fn srtp_runtime(
+    folder: &std::path::Path,
+    policy: &str,
+    traversal: &str,
+    server: &str,
+    port: u16,
+) -> Arc<zagsip_core::runtime::Runtime> {
+    use zagsip_core::runtime::{Caller, Command};
+    let input = serde_json::from_value(serde_json::json!({
+        "server": server, "username": "dut", "password": "synthetic-only",
+        "registerAccount": false, "mediaEncryption": policy, "mediaTraversal": traversal
+    }))
+    .unwrap();
+    zagsip_core::account::create(folder, input).unwrap();
+    let mut config = EmbeddedConfig::loopback()
+        .with_loopback_media(port, &folder.join("received.wav"))
+        .with_required_module("srtp");
+    if traversal == "ice" {
+        // ICE skips loopback, so it needs a real interface to gather from.
+        config = config.with_required_module("ice").with_all_interfaces();
+    }
+    let runtime = embedded(folder, config).await;
+    runtime
+        .execute(Command::Connect(Default::default()), Caller::Desktop)
+        .await
+        .unwrap();
+    runtime
+}
+
+/// No key may reach the snapshot or the disk; the rest of the crypto line stays readable.
+fn assert_no_srtp_key(folder: &std::path::Path, snapshot: &str, raws: &[String]) {
+    let keys: Vec<&str> = raws
+        .iter()
+        .filter_map(|raw| srtp::crypto(raw))
+        .map(|line| line.split("inline:").nth(1).unwrap())
+        .map(|key| key.split(['|', ' ']).next().unwrap())
+        .collect();
+    assert!(!keys.is_empty());
+    let mut stored = vec![snapshot.to_owned()];
+    for file in ["logs/sip.jsonl", "captures.db"] {
+        let bytes = std::fs::read(folder.join(file)).unwrap();
+        stored.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    for text in &stored {
+        for key in &keys {
+            assert!(key.len() > 20 && !text.contains(key), "Leaked SRTP key");
+        }
+    }
+    assert!(snapshot.contains(&format!("{} inline:[REDACTED]", srtp::SUITE)));
+}
+
+#[tokio::test]
+async fn srtp_policy_decides_the_offer_and_the_call_reports_what_was_negotiated() {
+    use srtp::{Answer, Peer, ENCRYPTED, PLAIN, SUITE};
+    use zagsip_core::{
+        model::MediaSecurity,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let encrypted = MediaSecurity::Srtp {
+        suite: SUITE.into(),
+    };
+    for (policy, answer, profile, security) in [
+        ("off", Answer::Plain, "RTP/AVP", MediaSecurity::Unencrypted),
+        ("optional", Answer::Encrypted, "RTP/AVP", encrypted.clone()),
+        ("optional", Answer::NoKey, "RTP/AVP", MediaSecurity::Unencrypted),
+        ("required", Answer::Encrypted, "RTP/SAVP", encrypted.clone()),
+    ] {
+        let case = format!("{policy} {answer:?}");
+        let folder = tempfile::tempdir().unwrap();
+        let peer = Peer::new(answer).await;
+        let runtime = srtp_runtime(folder.path(), policy, "off", &peer.address, 0).await;
+        let dial = Command::Dial {
+            target: format!("sip:peer@{}", peer.address),
+            account_id: None,
+        };
+        runtime.execute(dial, Caller::Desktop).await.unwrap();
+        wait(&runtime, |s| s.calls.iter().any(|c| c.state == "active")).await;
+        peer.wait("media", |s| s.media.len() > 50).await;
+        let size = if security == encrypted { ENCRYPTED } else { PLAIN };
+        {
+            let seen = peer.seen.lock().unwrap();
+            assert_eq!(srtp::proto(&seen.offers[0]), profile, "{case}");
+            assert_eq!(srtp::crypto(&seen.offers[0]).is_some(), policy != "off", "{case}");
+            assert!(seen.media.iter().all(|n| *n == size), "{case}: {:?}", seen.media);
+        }
+        let call = runtime.snapshot().calls[0].clone();
+        assert_eq!(call.media_security, Some(security.clone()), "{case}");
+        assert_eq!(call.signaling_transport.as_deref(), Some("UDP"), "{case}");
+        if security == encrypted {
+            // Hold and resume renegotiate the session. Neither may fall back to plain RTP.
+            for (held, state) in [(true, "held"), (false, "active")] {
+                let offers = peer.seen.lock().unwrap().offers.len();
+                let hold = Command::Hold {
+                    call_id: None,
+                    held,
+                };
+                runtime.execute(hold, Caller::Desktop).await.unwrap();
+                peer.wait("a re-INVITE", |s| s.offers.len() > offers).await;
+                wait(&runtime, |s| s.calls[0].state == state).await;
+            }
+            let before = peer.seen.lock().unwrap().media.len();
+            peer.wait("media after resuming", |s| s.media.len() > before + 50)
+                .await;
+            let seen = peer.seen.lock().unwrap();
+            assert!(seen.offers.iter().all(|o| srtp::crypto(o).is_some()
+                && srtp::proto(o) == profile));
+            assert!(seen.media.iter().all(|n| *n == size), "{case}: {:?}", seen.media);
+            drop(seen);
+            assert_eq!(runtime.snapshot().calls[0].media_security, Some(security));
+        }
+        let hangup = Command::Hangup { call_id: None };
+        runtime.execute(hangup, Caller::Desktop).await.unwrap();
+        wait(&runtime, |s| s.calls[0].state == "ended").await;
+        let snapshot = serde_json::to_string(&runtime.snapshot()).unwrap();
+        runtime.shutdown().await;
+        if policy != "off" {
+            let offers = peer.seen.lock().unwrap().offers.clone();
+            assert_no_srtp_key(folder.path(), &snapshot, &offers);
+        }
+        // The peer echoes the engine's packets, so audible output proves they decrypted.
+        let wave = std::fs::read(folder.path().join("received.wav")).unwrap();
+        let start = wave.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let loud = wave[start..]
+            .chunks_exact(2)
+            .filter(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 100)
+            .count();
+        assert!(loud > 1000, "{case}: inbound audio was silent");
+    }
+}
+
+#[tokio::test]
+async fn required_srtp_ends_the_call_without_sending_plain_audio() {
+    use srtp::{Answer, Peer};
+    use zagsip_core::runtime::{Caller, Command};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (answer, traversal) in [
+        (Answer::NoKey, "off"),
+        (Answer::ShortKey, "off"),
+        (Answer::Plain, "off"),
+        (Answer::Refused, "off"),
+        // ICE may still be connecting, so the call gets 10 seconds to negotiate a key.
+        // Nothing may be sent meanwhile.
+        (Answer::NoKey, "ice"),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let peer = Peer::new(answer).await;
+        let runtime = srtp_runtime(folder.path(), "required", traversal, &peer.address, 0).await;
+        let dial = Command::Dial {
+            target: format!("sip:peer@{}", peer.address),
+            account_id: None,
+        };
+        runtime.execute(dial, Caller::Desktop).await.unwrap();
+        if traversal == "ice" {
+            wait(&runtime, |s| s.calls.iter().any(|c| c.state == "active")).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        wait(&runtime, |s| s.calls.iter().any(|c| c.state == "ended")).await;
+        if answer != Answer::Refused {
+            peer.wait("a BYE", |s| s.byes > 0).await;
+        }
+        // Late packets would arrive now.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let call = runtime.snapshot().calls[0].clone();
+        runtime.shutdown().await;
+        let reason = call.reason.unwrap_or_default();
+        assert!(reason.contains("requires SRTP"), "{answer:?}: {reason}");
+        assert_eq!(call.media_security, None, "{answer:?}");
+        assert_eq!(peer.seen.lock().unwrap().media, [0usize; 0], "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn incoming_calls_follow_the_srtp_policy() {
+    use srtp::{Answer, Peer, ENCRYPTED, KEY, PLAIN, SUITE};
+    use zagsip_core::{
+        model::MediaSecurity,
+        runtime::{Caller, Command},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let key = format!("a=crypto:1 {SUITE} inline:{KEY}\r\n");
+    let encrypted = MediaSecurity::Srtp {
+        suite: SUITE.into(),
+    };
+    for (policy, profile, crypto, security) in [
+        ("required", "RTP/SAVP", key.as_str(), Some(encrypted.clone())),
+        ("required", "RTP/AVP", "", None),
+        ("optional", "RTP/SAVP", key.as_str(), Some(encrypted.clone())),
+        ("optional", "RTP/AVP", "", Some(MediaSecurity::Unencrypted)),
+    ] {
+        let case = format!("{policy} {profile}");
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let folder = tempfile::tempdir().unwrap();
+        let peer = Peer::new(Answer::Plain).await;
+        let runtime = srtp_runtime(folder.path(), policy, "off", &peer.address, port).await;
+        peer.invite(port, "incoming-srtp", profile, crypto).await;
+        if let Some(security) = security {
+            wait(&runtime, |s| s.calls.iter().any(|c| c.state == "ringing")).await;
+            let answer = Command::Answer { call_id: None };
+            runtime.execute(answer, Caller::Desktop).await.unwrap();
+            wait(&runtime, |s| s.calls[0].state == "active").await;
+            peer.wait("media", |s| s.media.len() > 10).await;
+            assert_eq!(runtime.snapshot().calls[0].media_security, Some(security.clone()), "{case}");
+            let snapshot = serde_json::to_string(&runtime.snapshot()).unwrap();
+            runtime.shutdown().await;
+            let seen = peer.seen.lock().unwrap();
+            let size = if security == encrypted { ENCRYPTED } else { PLAIN };
+            assert!(seen.media.iter().all(|n| *n == size), "{case}: {:?}", seen.media);
+            if security == encrypted {
+                let mut raws = seen.answers.clone();
+                raws.retain(|raw| raw.contains("m=audio"));
+                raws.push(key.clone());
+                assert_no_srtp_key(folder.path(), &snapshot, &raws);
+            }
+        } else {
+            peer.wait("a refusal", |s| s.statuses.iter().any(|c| c == "488"))
+                .await;
+            wait(&runtime, |s| {
+                s.logs
+                    .iter()
+                    .any(|log| log.level == "warn" && log.raw.contains("requires SRTP"))
+            })
+            .await;
+            assert!(runtime.snapshot().calls.is_empty(), "{case}");
+            runtime.shutdown().await;
+            assert!(peer.seen.lock().unwrap().media.is_empty(), "{case}");
+        }
+    }
 }
