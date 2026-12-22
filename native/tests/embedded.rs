@@ -81,6 +81,10 @@ async fn check_traversal(case: &str) {
     // Reserve a loopback TCP port without listening on it.
     let unreachable = tokio::net::TcpSocket::new_v4().unwrap();
     unreachable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = unreachable.local_addr().unwrap().to_string();
+    // macOS ignores a connection to a bound port without a listener. Free it to get a refusal.
+    #[cfg(target_os = "macos")]
+    drop(unreachable);
     let profile = AccountProfile {
         server: server.clone(),
         username: "dut".into(),
@@ -95,7 +99,7 @@ async fn check_traversal(case: &str) {
         .into(),
         ice_server_kind: if case == "ice" { "turn" } else { "stun" }.into(),
         traversal_server: if case == "unreachable" {
-            unreachable.local_addr().unwrap().to_string()
+            refused
         } else if case == "ice-host" {
             String::new()
         } else {
