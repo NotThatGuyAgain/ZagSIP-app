@@ -8,7 +8,7 @@ The `Release installers` GitHub Actions workflow builds these downloads:
 - `ZagSIP-<version>-macos-x86_64.dmg`: Intel, macOS 15+.
 - A SHA-256 checksum file beside each download.
 
-Desktop packages include the embedded SIP engine, static OpenSSL, certificates, ring sounds and required license notices. Windows packages include the app-local Microsoft C++ runtime; end users do not need Rust, Node.js, Visual Studio or a separate baresip installation. The optional MCP adapter still needs the source checkout and Node dependencies described in the main README; it is not bundled in these installers.
+Desktop packages include the embedded SIP engine, static OpenSSL, certificates, ring sounds and required license notices. Windows packages include the app-local Microsoft C++ runtime; end users do not need Rust, Node.js, Visual Studio or a separate baresip installation. The optional MCP adapter still needs the source checkout and Node dependencies described in [AI access](mcp.md); it is not bundled in these installers.
 
 ## Download a build
 
@@ -56,7 +56,7 @@ Everything downloaded for a release is pinned, so a changed upstream file fails 
 | OpenSSL on macOS | `scripts/build-openssl.sh` | Change the version and the SHA-256 from the OpenSSL release |
 | OpenSSL and Inno Setup on Windows | `release.yml`, `windows-usable.yml` | Change the Chocolatey `--version`; the OpenSSL package checks the installer's hash |
 | GitHub Actions | All workflows | Change the commit SHA and its version comment |
-| cargo-audit | `pr-checks.yml` | Change the version and SHA-256 |
+| cargo-audit | `audit.yml` | Change the version and SHA-256 |
 
 The OpenSSL Windows installer may disappear upstream after a newer release. The install step then fails until the pin is raised. Check for OpenSSL security releases before every release, because these copies are linked into the app.
 

@@ -2,7 +2,7 @@
 
 Instructions for AI coding agents (Codex, Claude Code and others) working in this repository. Humans may find it useful too.
 
-ZagSIP is a native desktop SIP client: Rust, a GPUI desktop (`native/src/desktop_gpui/`), statically linked baresip on an engine thread (`native/engine/shim.c`, `native/src/baresip*`), and an optional TypeScript MCP adapter (`mcp/`). Read `README.md` for behavior, `docs/architecture.md` for the module design (the `Runtime::execute(Command, Caller)` seam) and `GLOSSARY.md` for terms. Use the glossary's words in code, UI text and docs (for example, an account is "selected", not "active").
+ZagSIP is a native desktop SIP client: Rust, a GPUI desktop (`native/src/desktop_gpui/`), statically linked baresip on an engine thread (`native/engine/shim.c`, `native/src/baresip*`), and an optional TypeScript MCP adapter (`mcp/`). Read `README.md` for an overview, `docs/usage.md`, `docs/diagnostics.md` and `docs/mcp.md` for behavior, `docs/architecture.md` for the module design (the `Runtime::execute(Command, Caller)` seam) and `GLOSSARY.md` for terms. Use the glossary's words in code, UI text and docs (for example, an account is "selected", not "active").
 
 ## Repositories
 
