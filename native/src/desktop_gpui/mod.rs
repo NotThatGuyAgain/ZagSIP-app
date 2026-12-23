@@ -155,6 +155,7 @@ pub struct AccountForm {
     pub has_password: bool,
     pub transport: String,
     pub outbound_proxy: String,
+    pub sip_outbound: bool,
     pub media_encryption: String,
     pub media_traversal: String,
     pub traversal_server: String,
@@ -668,6 +669,7 @@ impl ZagSipApp {
             profile.transport.clone()
         };
         self.form.outbound_proxy = profile.outbound_proxy.clone();
+        self.form.sip_outbound = profile.sip_outbound;
         self.form.password.clear();
         self.form.has_password = profile.has_password;
         self.form.media_encryption = profile.media_encryption.clone();
@@ -801,6 +803,7 @@ impl ZagSipApp {
                 auth_username: self.form.auth_username.clone(),
                 transport: self.form.transport.clone(),
                 outbound_proxy: self.form.outbound_proxy.clone(),
+                sip_outbound: self.form.sip_outbound,
                 headers: self.form.headers.clone(),
                 has_password: self.form.has_password,
                 media_encryption: self.form.media_encryption.clone(),

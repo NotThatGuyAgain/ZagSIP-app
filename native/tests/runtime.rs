@@ -25,6 +25,7 @@ mod redaction;
 
 const FIXTURE_REGISTERED: Registration = Registration::Registered {
     effective_expiry_seconds: None,
+    sip_outbound: None,
 };
 static FIXTURES: LazyLock<Mutex<HashMap<PathBuf, Arc<Fixture>>>> = LazyLock::new(Default::default);
 fn fixture(folder: &Path) -> Arc<Fixture> {
@@ -3574,6 +3575,7 @@ async fn registered_event_updates_effective_expiry_in_runtime_and_mcp_status() {
             s.registration
                 == Registration::Registered {
                     effective_expiry_seconds: expiry,
+                    sip_outbound: None,
                 }
         })
         .await;
@@ -3585,6 +3587,58 @@ async fn registered_event_updates_effective_expiry_in_runtime_and_mcp_status() {
         assert_eq!(status["result"]["registration"], "Registered");
     }
     bridge.shutdown().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn sip_outbound_reaches_the_engine_per_account_and_its_flow_is_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    let runtime = managed_runtime(folder.path()).await;
+    enable_mcp(&runtime).await;
+    let first = accounts(&runtime).await.selected.unwrap();
+    wait_until(&runtime, |s| s.registration == FIXTURE_REGISTERED).await;
+    let applied = observations(folder.path(), "applyAccount");
+    assert_eq!(applied.last().unwrap()["sipInstance"], "");
+
+    let mut input = account_input("Outbound", "two");
+    input.profile.sip_outbound = true;
+    let outbound = zagsip_core::account::create(folder.path(), input).unwrap();
+    switch_on_desktop(&runtime, &outbound).await.unwrap();
+    let flow = json!({"negotiated":true,"transport":"udp","keepAlive":"stun","intervalSeconds":29,"flowTimer":false});
+    wait_until(&runtime, |s| {
+        s.is_applied(&outbound)
+            && matches!(&s.registration, Registration::Registered { sip_outbound: Some(f), .. }
+                if serde_json::to_value(f).unwrap() == flow)
+    })
+    .await;
+    let applied = observations(folder.path(), "applyAccount");
+    let instance = applied.last().unwrap()["sipInstance"].as_str().unwrap().to_owned();
+    assert_eq!(
+        instance,
+        zagsip_core::account::sip_instance(folder.path(), &outbound).unwrap()
+    );
+    let status = runtime
+        .execute(Command::Status, Caller::Mcp)
+        .await
+        .unwrap();
+    let Outcome::Status(status) = status else {
+        panic!("{status:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["registrationState"]["sipOutbound"],
+        flow
+    );
+
+    // Switching back retires the flow; the other account sends no instance.
+    switch_on_desktop(&runtime, &first).await.unwrap();
+    wait_until(&runtime, |s| {
+        s.is_applied(&first) && s.registration == FIXTURE_REGISTERED
+    })
+    .await;
+    assert_eq!(
+        observations(folder.path(), "applyAccount").last().unwrap()["sipInstance"],
+        ""
+    );
     runtime.shutdown().await;
 }
 

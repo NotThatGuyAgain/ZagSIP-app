@@ -55,6 +55,21 @@ On first launch, the single `account-profile.json` profile and its saved passwor
 
 This version registers one account at a time; other saved accounts cannot receive calls. It starts one outbound conversation at a time. Incoming calls can still arrive during a conversation; the dialer prioritizes the incoming ringing call. Multiple-line management, transfers, contacts, tray behavior, device selection in the UI, recording, and AI voice streaming are future work. Audio currently uses the platform default device. Call history and redacted SIP messages are saved together in the application profile and restored on restart.
 
+### SIP signaling NAT
+
+**SIP signaling NAT** in the account editor is **Off** by default. **SIP outbound (RFC 5626)** asks the registrar for an outbound flow: REGISTER carries `Supported: gruu, outbound, path`, a `reg-id` and a `+sip.instance` (a random UUID drawn once per account and saved with it), and goes through the outbound proxy, or through the server when no proxy is set. It requires **Register account**. The setting is saved per account and applies when the account is applied, including on a live edit or switch.
+
+The engine sends SIP keep-alives only when the registrar's 200 OK includes `Require: outbound`. A server that does not support RFC 5626 gets none, whatever the account says. The keep-alive starts with the first such 200 OK and keeps its interval through every refresh, even when a refresh changes `Flow-Timer` or leaves out `Require: outbound`. It ends when the flow fails. Disconnecting, switching accounts or registering again first unregisters, then closes the old flow (the SIP sockets and TCP/TLS connections are rebuilt), so no keep-alive outlives its registration; the next registration waits for that, at most 4 s. During a call the old connections stay open, as closing them would drop the call.
+
+| Transport | Keep-alive | Interval |
+| --- | --- | --- |
+| UDP | STUN Binding on the SIP socket | The registrar's `Flow-Timer`, otherwise 29 s |
+| TCP, TLS | CRLFCRLF ping, a missing pong for 10 s closes the connection | The registrar's `Flow-Timer`, otherwise 120 s, never below 20 s |
+
+Each keep-alive goes out after 80–100% of the interval. When connected, the editor shows the keep-alive the engine runs for the active account, and MCP `get_status` reports it as `registrationState.sipOutbound` (`negotiated`, `transport`, `keepAlive`, `intervalSeconds`, `flowTimer`). If a keep-alive fails or the STUN-reported public address changes, registration fails with `SIP outbound flow failed (...)` and the engine registers again by itself after its RFC 5626 back-off (30–60 s after a first failure, longer after repeated ones); **Connect** retries at once.
+
+ZagSIP offers no manual keep-alive interval and no keep-alive without SIP outbound. This needs adapter work, not engine changes: the pinned libre exports `sip_keepalive_start`, which takes a caller-chosen interval and works without outbound negotiation, but baresip's registration path only starts it from a `Require: outbound` response. The pinned engine also offers no manual public Contact/Via address and no rewrite of the Contact from `received`/`rport`, so ZagSIP exposes neither. Without SIP outbound, Contact and Via carry this device's local address; Via always includes `rport`, so a server can still answer through the NAT. Network interface changes are not followed; reconnect after changing networks.
+
 ### Audio encryption
 
 Choose **Audio encryption** in the account editor. New and existing accounts start with **Off**.
@@ -71,7 +86,7 @@ The SRTP key travels inside the SIP messages (SDES). Use it with **TLS** transpo
 
 ### Media traversal
 
-Choose **Media traversal** in the account editor to control how the other party reaches your RTP audio. The outbound proxy routes SIP requests. SIP keep-alive traffic maintains the signaling path. Neither setting discovers or relays media addresses.
+Choose **Media traversal** in the account editor to control how the other party reaches your RTP audio. The outbound proxy routes SIP requests. SIP signaling NAT maintains the signaling path. Neither setting discovers or relays media addresses.
 
 | Mode | Server and credentials | What the other party receives |
 | --- | --- | --- |
@@ -86,7 +101,7 @@ ICE gathers eligible local addresses, skipping loopback and link-local interface
 
 The SIP and TURN passwords have separate keys in the same account credential store. Blank fields keep that account's saved passwords. Turning traversal off leaves the saved TURN password available for later use. **Duplicate** asks whether to copy both passwords and **Delete** removes both. A connected edit or queued switch waits for calls and pending dials to end. Only the applied account's traversal settings reach the engine.
 
-Loopback tests cover synthetic media and signaling. Real NAT mappings, firewall behavior, ICE peer negotiation and provider interoperability still need validation on the target network.
+Loopback tests cover synthetic media and signaling, including SIP outbound negotiation, UDP STUN and TCP CRLF keep-alives, flow loss and account isolation. Real NAT mappings, firewall behavior, TLS keep-alives, ICE peer negotiation and provider interoperability still need validation on the target network.
 
 ## Diagnostics
 

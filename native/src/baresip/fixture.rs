@@ -37,6 +37,7 @@ struct Instance {
     registered: AtomicBool,
     expiry: AtomicU32,
     fail: AtomicBool,
+    sip_outbound: AtomicBool,
     incoming: bool,
     multiple_calls: bool,
     reject_register: Arc<AtomicBool>,
@@ -65,6 +66,7 @@ impl EngineFactory for Fixture {
                 registered: AtomicBool::new(false),
                 expiry: AtomicU32::new(0),
                 fail: AtomicBool::new(false),
+                sip_outbound: AtomicBool::new(false),
                 incoming: self.incoming.load(Ordering::Acquire),
                 multiple_calls: self.multiple_calls.load(Ordering::Acquire),
                 reject_register: self.reject_register.clone(),
@@ -98,10 +100,12 @@ impl Engine for Instance {
                 Intent::ApplyAccount {
                     profile,
                     traversal_password,
+                    sip_instance,
                     ..
                 } => {
                     let nat = crate::account::media_nat(profile);
-                    json!({"intent":"applyAccount","profile":profile,"mediaNat":{"module":nat.module,"server":nat.server,"username":nat.username,"credentials":nat.credentials,"hasPassword":!traversal_password.is_empty()}})
+                    let instance = if profile.sip_outbound { sip_instance.as_str() } else { "" };
+                    json!({"intent":"applyAccount","profile":profile,"mediaNat":{"module":nat.module,"server":nat.server,"username":nat.username,"credentials":nat.credentials,"hasPassword":!traversal_password.is_empty()},"sipInstance":instance})
                 }
                 Intent::Register => {
                     json!({"intent":"register","expirySeconds":self.expiry.load(Ordering::Acquire)})
@@ -135,6 +139,8 @@ impl Engine for Instance {
                     self.registered.store(false, Ordering::Release);
                     self.fail
                         .store(profile.server == "register-fail.test", Ordering::Release);
+                    self.sip_outbound
+                        .store(profile.sip_outbound, Ordering::Release);
                     if profile.headers.iter().any(|h| h.name == "X-Fail") {
                         let sink = self.sink.clone();
                         tokio::spawn(async move {
@@ -151,9 +157,12 @@ impl Engine for Instance {
                     }
                     let fail = self.fail.load(Ordering::Acquire);
                     self.registered.store(!fail, Ordering::Release);
-                    (self.sink)(EngineEvent::Message(
-                        json!({"type":if fail {"REGISTER_FAIL"} else {"REGISTER_OK"},"param":if fail {"408 Request Timeout"} else {"200 OK"}}),
-                    ));
+                    let mut event = json!({"type":if fail {"REGISTER_FAIL"} else {"REGISTER_OK"},"param":if fail {"408 Request Timeout"} else {"200 OK"}});
+                    if !fail && self.sip_outbound.load(Ordering::Acquire) {
+                        // As if the registrar answered Require: outbound without a Flow-Timer.
+                        event["sipOutbound"] = json!({"negotiated":true,"transport":"udp","keepAlive":"stun","intervalSeconds":29,"flowTimer":false});
+                    }
+                    (self.sink)(EngineEvent::Message(event));
                 }
                 Intent::RegistrationInfo
                     if self.multiple_calls && !self.active.swap(true, Ordering::AcqRel) =>

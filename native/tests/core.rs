@@ -761,3 +761,147 @@ fn disk_trace_rotation_keeps_two_archives() {
             .contains("event 2")
     );
 }
+
+#[test]
+fn register_responses_report_the_sip_outbound_flow_the_engine_keeps_alive() {
+    use zagsip_core::registration::SipOutbound;
+    let ok = |extra: &str| {
+        format!("SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 127.0.0.1:5060\r\nCSeq: 2 REGISTER\r\n{extra}Content-Length: 0\r\n\r\n")
+    };
+    let udp = SipOutbound::from_register_response(
+        &ok("Require: path, outbound\r\nFlow-Timer: 25\r\n"),
+        "UDP",
+    )
+    .unwrap();
+    assert!(udp.negotiated && udp.flow_timer);
+    assert_eq!(
+        (udp.transport.as_str(), udp.keep_alive.as_deref(), udp.interval_seconds),
+        ("udp", Some("stun"), Some(25))
+    );
+    assert_eq!(
+        udp.summary(),
+        "SIP outbound negotiated over UDP: STUN keep-alive every 25 s (registrar Flow-Timer)"
+    );
+    // Without Flow-Timer, libre's defaults apply; TCP/TLS never ping more often than 20 s.
+    let tcp = SipOutbound::from_register_response(&ok("require: outbound\r\n"), "TCP").unwrap();
+    assert_eq!(
+        (tcp.keep_alive.as_deref(), tcp.interval_seconds, tcp.flow_timer),
+        (Some("crlf"), Some(120), false)
+    );
+    let tls = SipOutbound::from_register_response(
+        &ok("Require: outbound\r\nFlow-Timer: 5\r\n"),
+        "TLS",
+    )
+    .unwrap();
+    assert_eq!(tls.interval_seconds, Some(20));
+    let udp_default =
+        SipOutbound::from_register_response(&ok("Require: outbound\r\n"), "UDP").unwrap();
+    assert_eq!(udp_default.interval_seconds, Some(29));
+    // A registrar that ignores outbound gets no keep-alive, whatever Flow-Timer says.
+    let refused =
+        SipOutbound::from_register_response(&ok("Flow-Timer: 25\r\n"), "UDP").unwrap();
+    assert!(!refused.negotiated && !refused.flow_timer);
+    assert_eq!(refused.keep_alive, None);
+    assert!(refused.summary().contains("did not answer Require: outbound"));
+    // Only 2xx responses to REGISTER describe a flow.
+    for (raw, transport) in [
+        (ok("Require: outbound\r\n").replace("REGISTER", "INVITE"), "UDP"),
+        (
+            ok("Require: outbound\r\n").replace("200 OK", "401 Unauthorized"),
+            "UDP",
+        ),
+        ("REGISTER sip:example.test SIP/2.0\r\nCSeq: 1 REGISTER\r\n\r\n".into(), "UDP"),
+    ] {
+        assert_eq!(SipOutbound::from_register_response(&raw, transport), None);
+    }
+}
+
+#[test]
+fn a_failed_outbound_flow_is_named_in_the_registration_failure() {
+    use zagsip_core::registration::Registration;
+    let flow = json!({"negotiated":true,"transport":"udp","keepAlive":"stun","intervalSeconds":29,"flowTimer":false});
+    let mut state = Registration::default();
+    state.apply_event(&json!({"type":"REGISTER_OK","sipOutbound":flow}));
+    assert_eq!(
+        serde_json::to_value(&state).unwrap(),
+        json!({"state":"registered","sipOutbound":flow})
+    );
+    state.apply_event(&json!({"type":"REGISTER_FAIL","param":"Connection timed out","sipOutboundFlowFailed":true}));
+    assert_eq!(
+        state.reason(),
+        "SIP outbound flow failed (Connection timed out). The engine registers again automatically."
+    );
+    // A failure the adapter does not attribute to the flow stays as reported.
+    state.apply_event(&json!({"type":"REGISTER_OK","sipOutbound":flow}));
+    state.apply_event(&json!({"type":"REGISTER_FAIL","param":"Connection timed out"}));
+    assert_eq!(state.reason(), "Connection timed out");
+}
+
+/// A traced REGISTER (`expires` in its Contact) or a response to one.
+fn register_trace(call_id: &str, start: &str, extra: &str) -> String {
+    format!("{start}\r\nVia: SIP/2.0/UDP 127.0.0.1:5060\r\nCall-ID: {call_id}\r\nCSeq: 1 REGISTER\r\n{extra}Content-Length: 0\r\n\r\n")
+}
+
+#[test]
+fn the_reported_flow_is_the_keep_alive_libre_started_not_the_last_response() {
+    use zagsip_core::registration::FlowTracker;
+    let register = |expires: u32| {
+        register_trace("a", "REGISTER sip:example.test SIP/2.0", &format!("Contact: <sip:u@127.0.0.1:5060>;expires={expires};reg-id=1\r\n"))
+    };
+    let ok = |call_id: &str, extra: &str| register_trace(call_id, "SIP/2.0 200 OK", extra);
+    let interval = |tracker: &FlowTracker| tracker.registered().and_then(|f| f.interval_seconds);
+    let mut tracker = FlowTracker::default();
+    tracker.reset(true);
+    tracker.trace(true, "UDP", &register(60));
+    tracker.trace(false, "UDP", &ok("a", "Require: outbound\r\nFlow-Timer: 1\r\n"));
+    assert_eq!(interval(&tracker), Some(1));
+    // libre starts the keep-alive once per client: a refresh with another Flow-Timer, or
+    // without Require: outbound, leaves it running as it is.
+    tracker.trace(true, "UDP", &register(60));
+    tracker.trace(false, "UDP", &ok("a", "Require: outbound\r\nFlow-Timer: 25\r\n"));
+    assert_eq!(interval(&tracker), Some(1));
+    tracker.trace(true, "UDP", &register(60));
+    tracker.trace(false, "UDP", &ok("a", ""));
+    let flow = tracker.registered().unwrap();
+    assert!(flow.negotiated && flow.flow_timer);
+    assert_eq!(flow.interval_seconds, Some(1));
+    // A retired client's unregistration, or a response for another Call-ID, changes nothing.
+    tracker.trace(true, "UDP", &register(0).replace("Call-ID: a", "Call-ID: old"));
+    tracker.trace(false, "UDP", &ok("old", ""));
+    assert_eq!(interval(&tracker), Some(1));
+
+    // A UDP REGISTER timeout leaves the keep-alive running; a SIP status is no flow failure.
+    tracker.trace(true, "UDP", &register(60));
+    assert!(!tracker.failed("Connection timed out"));
+    assert!(!tracker.failed("403 Forbidden"));
+    assert_eq!(interval(&tracker), Some(1));
+    // An error with no REGISTER in flight comes from the keep-alive: the flow is gone, and
+    // the next 2xx starts a new keep-alive with its own Flow-Timer.
+    assert!(tracker.failed("Connection timed out"));
+    tracker.trace(true, "UDP", &register(60));
+    tracker.trace(false, "UDP", &ok("a", "Require: outbound\r\nFlow-Timer: 25\r\n"));
+    assert_eq!(interval(&tracker), Some(25));
+
+    // A TCP connection lost under a REGISTER ends the keep-alive.
+    tracker.reset(true);
+    tracker.trace(true, "TCP", &register(60));
+    tracker.trace(false, "TCP", &ok("a", "Require: outbound\r\n"));
+    assert_eq!(interval(&tracker), Some(120));
+    tracker.trace(true, "TCP", &register(60));
+    assert!(tracker.failed("Connection reset by peer"));
+
+    // A new client (another Call-ID) starts on a fresh flow; without Require: outbound it
+    // runs no keep-alive.
+    tracker.trace(true, "UDP", &register(60).replace("Call-ID: a", "Call-ID: b"));
+    tracker.trace(false, "UDP", &ok("b", "Flow-Timer: 25\r\n"));
+    let flow = tracker.registered().unwrap();
+    assert!(!flow.negotiated);
+    assert_eq!(flow.keep_alive, None);
+    assert!(!tracker.failed("Connection timed out"));
+
+    // Without SIP outbound nothing is reported.
+    tracker.reset(false);
+    tracker.trace(true, "UDP", &register(60));
+    tracker.trace(false, "UDP", &ok("a", "Require: outbound\r\n"));
+    assert_eq!(tracker.registered(), None);
+}
