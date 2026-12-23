@@ -26,6 +26,13 @@ desktop = ["dep:gpui", "dep:gpui_ce_platform", "dep:rfd", "dep:arboard", "dep:wi
 test-fixture = []
 embedded-engine = ["dep:cmake", "dep:cc"]
 
+[lints.clippy]
+# Structural style lints: judged case by case in review, not worth a CI failure.
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [build-dependencies]
 cmake = { version = "0.1", optional = true }
 cc = { version = "1", optional = true }

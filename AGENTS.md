@@ -19,8 +19,10 @@ Run these before opening or updating a PR. All of them work on Linux and Windows
 
 ```sh
 cargo test  --manifest-path native/Cargo.toml --no-default-features --features test-fixture
-cargo check --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture
+cargo clippy --manifest-path native/Cargo.toml --no-default-features --features desktop,test-fixture --all-targets -- -D warnings
 ```
+
+CI also runs CodeQL and a dependency audit (`cargo audit` and `npm audit`) on every PR. Fix a Clippy warning rather than silencing it; if its suggestion would change behavior, rewrite the code instead of applying it.
 
 When Node.js is available, also run `npm ci && npm run build && npm test && npm run test:release`. If it is not available locally, CI runs them; say so in the PR.
 

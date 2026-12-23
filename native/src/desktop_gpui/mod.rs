@@ -54,8 +54,9 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AccountConfirm {
+    #[default]
     None,
     Duplicate,
     Delete,
@@ -166,12 +167,6 @@ pub struct AccountForm {
     pub has_traversal_password: bool,
     pub headers: Vec<Header>,
     pub user_agent: String,
-}
-
-impl Default for AccountConfirm {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 enum UiEvent {
