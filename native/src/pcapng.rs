@@ -61,10 +61,11 @@ pub fn write(
             next = media.next().transpose()?;
         }
         let (source, destination, placeholder) = endpoints(log);
-        let transport = match log.transport.as_deref() {
-            Some(t @ ("UDP" | "TCP" | "TLS" | "WS" | "WSS")) => t,
-            _ => "unknown",
-        };
+        let transport = log
+            .transport
+            .as_deref()
+            .filter(|t| matches!(*t, "UDP" | "TCP" | "TLS" | "WS" | "WSS"))
+            .unwrap_or("unknown");
         let mut comment = format!("SIP original transport: {transport}");
         if placeholder {
             comment.push_str("; placeholder endpoints");

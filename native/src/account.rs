@@ -735,7 +735,7 @@ fn host_port(value: &str) -> bool {
             None => (Some(value), None),
         },
     };
-    let host_ok = host.map_or(true, |host| {
+    let host_ok = host.is_none_or(|host| {
         host.len() <= 253
             // A fully qualified name may end in a dot.
             && host.strip_suffix('.').unwrap_or(host).split('.').all(|label| {
