@@ -56,7 +56,7 @@ Everything downloaded for a release is pinned, so a changed upstream file fails 
 | OpenSSL on macOS | `scripts/build-openssl.sh` | Change the version and the SHA-256 from the OpenSSL release |
 | OpenSSL and Inno Setup on Windows | `release.yml`, `windows-usable.yml` | Change the Chocolatey `--version`; the OpenSSL package checks the installer's hash |
 | GitHub Actions | All workflows | Change the commit SHA and its version comment |
-| cargo-audit | `pr-checks.yml` | Change the version and SHA-256 |
+| cargo-audit | `audit.yml` | Change the version and SHA-256 |
 
 The OpenSSL Windows installer may disappear upstream after a newer release. The install step then fails until the pin is raised. Check for OpenSSL security releases before every release, because these copies are linked into the app.
 
